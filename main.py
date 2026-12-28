@@ -31,6 +31,8 @@ from collections import Counter, deque
 from intelligence.drivers import DriverManager
 from intelligence.behavior import BehaviorAnalyzer
 from vision.track_geometry import TrackGeometry
+from vision.pit_lane import PitLaneDetector
+from interface.dashboard import RaceDashboard
 from database.decisions import DecisionDatabase
 
 
@@ -405,6 +407,8 @@ class RaceVisionAI:
 
         self.behavior = BehaviorAnalyzer()
         self.geometry = TrackGeometry()
+        self.pit_detector = PitLaneDetector()
+        self.dashboard = RaceDashboard()
 
         self.vision = VisionEngine()
 
@@ -515,6 +519,7 @@ class RaceVisionAI:
         )
 
 
+
     def analyze(self, tracks):
 
         for track in tracks.values():
@@ -525,10 +530,69 @@ class RaceVisionAI:
             if track.age < 4:
                 continue
 
-            decision = self.geometry.analyze_track(track)
+            pit_event = self.pit_detector.update(track)
+
+            if pit_event:
+
+                self.database.save_decision(
+                    self.session_id,
+                    track,
+                    pit_event
+                )
+
+                self.behavior.record_count(
+                    track.id,
+                    pit_event
+                )
+
+                print(
+                    f"T{track.id} "
+                    f"#{track.car_number or '?'} "
+                    f"{pit_event}"
+                )
+
+            pit_status = self.pit_detector.get_status(
+                track.id
+            )
+
+            if pit_status == "PIT_LANE":
+
+                track.current_behavior = (
+                    pit_event or "PIT_LANE"
+                )
+
+                # Pit travel should not be recorded
+                # as an ordinary racing lane change.
+                self.geometry.last_sample.pop(
+                    track.id,
+                    None
+                )
+
+                continue
+
+            # Preserve the exit event on the frame
+            # when it occurs.
+            if pit_event == "PIT_LANE_EXITED":
+
+                track.current_behavior = pit_event
+
+                self.geometry.last_sample.pop(
+                    track.id,
+                    None
+                )
+
+                continue
+
+            decision = self.geometry.analyze_track(
+                track
+            )
 
             if decision is None:
-                track.current_behavior = "OFF_TRACK_OR_UNKNOWN"
+
+                track.current_behavior = (
+                    "OFF_TRACK_OR_UNKNOWN"
+                )
+
                 continue
 
             if decision == "OBSERVING":
@@ -577,6 +641,7 @@ class RaceVisionAI:
                 track
             )
 
+
     def draw(self, frame, tracks, fps):
 
         display = frame.copy()
@@ -621,119 +686,29 @@ class RaceVisionAI:
                 1
             )
 
-        # Main status panel.
-        cv2.rectangle(
-            display,
-            (5, 5),
-            (min(355, width - 1), 110),
-            (20, 20, 20),
-            -1
-        )
-
-        active = [
-            t for t in tracks.values()
-            if t.missed_frames == 0
-        ]
-
-        identified = sum(
-            t.car_number is not None
-            for t in active
-        )
-
-        team_found = sum(
-            self.is_team_car(t)
-            for t in active
-        )
-
-        info = [
-            f"RACEVISION AI V{VERSION}",
-            f"Objects: {len(active)} | IDs: {identified}",
-            f"Team cars visible: {team_found}",
-            f"FPS: {fps:.1f}",
-            "Click: select | 1-3: assign | Q: quit"
-        ]
-
-        for index, line in enumerate(info):
-
-            cv2.putText(
-                display,
-                line,
-                (15, 25 + index * 20),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.43,
-                (255, 255, 255),
-                1
-            )
-
-        # Selected driver information.
         selected = tracks.get(
             self.selected_id
         )
 
-        if selected:
+        panel = self.dashboard.render(
+            height,
+            tracks,
+            self.team_cars,
+            selected,
+            self.pit_detector,
+            self.database,
+            self.session_id,
+            fps
+        )
 
-            panel_width = min(335, width)
-            left = width - panel_width
+        # Dashboard is placed BESIDE the video.
+        # The video capture region stays unchanged.
 
-            panel_height = min(320, height)
+        combined = np.hstack(
+            (display, panel)
+        )
 
-            cv2.rectangle(
-                display,
-                (left, 115),
-                (width - 1, min(height - 1, 115 + panel_height)),
-                (25, 25, 25),
-                -1
-            )
-
-            decisions = (
-                self.database.get_decisions(
-                    self.session_id,
-                    selected.id,
-                    limit=6
-                )
-            )
-
-            lines = [
-                "DRIVER INTELLIGENCE",
-                f"Track: T{selected.id}",
-                f"Car: #{selected.car_number or '?'}",
-                f"Name: {selected.driver_name}",
-                f"Identity: {selected.identity_source}",
-                f"Team: {'YES' if self.is_team_car(selected) else 'NO'}",
-                f"Behavior: {selected.current_behavior}",
-                f"Sector: {getattr(selected, 'track_sector', 'UNKNOWN')}",
-                f"Lane: {getattr(selected, 'racing_lane', 'UNKNOWN')}",
-                f"Lane pos: {getattr(selected, 'lane_position', 0.0):.2f}",
-                f"Lap progress: {getattr(selected, 'track_progress', 0.0)*100:.1f}%",
-                f"Decisions: {self.database.get_decision_count(self.session_id, selected.id)}",
-                "",
-                "RECENT OBSERVATIONS:"
-            ]
-
-            for decision, timestamp in decisions:
-
-                lines.append(
-                    f"{timestamp[11:19]} {decision}"
-                )
-
-            for index, line in enumerate(lines):
-
-                py = 135 + index * 20
-
-                if py >= height - 5:
-                    break
-
-                cv2.putText(
-                    display,
-                    line,
-                    (left + 10, py),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.40,
-                    (255, 255, 255),
-                    1
-                )
-
-        return display
+        return combined
 
     def run(self):
 
@@ -779,6 +754,10 @@ class RaceVisionAI:
 
             if not self.geometry.calibrate(racing_image):
                 print("Track calibration cancelled.")
+                return
+
+            if not self.pit_detector.calibrate(racing_image):
+                print("Pit calibration cancelled.")
                 return
 
             region = {
