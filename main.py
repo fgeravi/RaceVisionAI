@@ -1,16 +1,20 @@
 """
-RaceVisionAI V0.1
+RaceVisionAI V0.2
+Driver Intelligence Foundation
 
-Independent visual tracking of racing activity.
+Independent racing vision and behavior observation.
 
 Features:
-- Live screen capture
-- Motion-based object detection
-- Temporary object tracking IDs
-- Team car configuration
-- Click-to-select objects
-- Manual car number assignment
-- SQLite observation storage
+- Screen capture
+- Moving-object detection
+- Temporary object tracking
+- Automatic car-number OCR
+- Driver names and profiles
+- Automatic team-car highlighting
+- Observed movement decisions
+- Nearby-car interaction recording
+- SQLite driver history
+- Selected-driver information panel
 
 No simulator telemetry is accessed.
 """
@@ -18,114 +22,64 @@ No simulator telemetry is accessed.
 import cv2
 import numpy as np
 import mss
-import sqlite3
+import pytesseract
 import time
-from datetime import datetime
-from pathlib import Path
+import uuid
+import re
+from collections import Counter, deque
+
+from intelligence.drivers import DriverManager
+from intelligence.behavior import BehaviorAnalyzer
+from vision.track_geometry import TrackGeometry
+from database.decisions import DecisionDatabase
 
 
-# -----------------------------------
-# CONFIGURATION
-# -----------------------------------
-
-VERSION = "0.1"
+VERSION = "0.2"
 
 MIN_OBJECT_AREA = 90
 MAX_TRACK_DISTANCE = 85
 MAX_MISSED_FRAMES = 20
 
-DATABASE_PATH = Path("database/observations.sqlite3")
+OCR_INTERVAL = 15
+OCR_MATCH_DISTANCE = 90
 
 
-# -----------------------------------
-# DATABASE
-# -----------------------------------
+# -------------------------------------------------
+# TRACKED CAR
+# -------------------------------------------------
 
-class ObservationDatabase:
+class TrackedCar:
 
-    def __init__(self):
-
-        DATABASE_PATH.parent.mkdir(
-            parents=True,
-            exist_ok=True
-        )
-
-        self.connection = sqlite3.connect(
-            DATABASE_PATH
-        )
-
-        self.connection.execute("""
-            CREATE TABLE IF NOT EXISTS observations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT,
-                track_id INTEGER,
-                car_number TEXT,
-                x REAL,
-                y REAL,
-                velocity_x REAL,
-                velocity_y REAL
-            )
-        """)
-
-        self.connection.commit()
-
-    def record(self, track):
-
-        self.connection.execute(
-            """
-            INSERT INTO observations
-            (
-                timestamp,
-                track_id,
-                car_number,
-                x,
-                y,
-                velocity_x,
-                velocity_y
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                datetime.now().isoformat(),
-                track.id,
-                track.car_number,
-                track.x,
-                track.y,
-                track.vx,
-                track.vy
-            )
-        )
-
-    def commit(self):
-        self.connection.commit()
-
-    def close(self):
-        self.connection.commit()
-        self.connection.close()
-
-
-# -----------------------------------
-# TRACKED OBJECT
-# -----------------------------------
-
-class TrackedObject:
-
-    def __init__(self, track_id, x, y, box):
+    def __init__(self, track_id, x, y, box, drivers):
 
         self.id = track_id
 
         self.x = x
         self.y = y
 
-        self.vx = 0
-        self.vy = 0
+        self.vx = 0.0
+        self.vy = 0.0
 
         self.box = box
 
-        self.car_number = None
-
         self.missed_frames = 0
         self.age = 0
+
+        self.car_number = None
+
+        self.number_votes = Counter()
+
+        self.driver_name = drivers.get_driver_name(
+            track_id
+        )
+
+        self.identity_source = "PLACEHOLDER"
+
+        self.current_behavior = "UNKNOWN"
+
+        self.history = deque(maxlen=100)
+
+        self.history.append((x, y))
 
     def update(self, x, y, box):
 
@@ -137,53 +91,91 @@ class TrackedObject:
 
         self.box = box
 
-        self.missed_frames = 0
         self.age += 1
+        self.missed_frames = 0
+
+        self.history.append((x, y))
+
+    def assign_number(self, number, drivers, manual=False):
+
+        number = str(number).lstrip("#")
+
+        if not number.isdigit():
+            return
+
+        if manual:
+
+            self.car_number = number
+
+        else:
+
+            self.number_votes[number] += 1
+
+            best_number, votes = (
+                self.number_votes.most_common(1)[0]
+            )
+
+            if votes < 2:
+                return
+
+            self.car_number = best_number
+
+        self.driver_name = drivers.get_driver_name(
+            self.id,
+            self.car_number
+        )
+
+        self.identity_source = (
+            drivers.get_identity_source(
+                self.car_number
+            )
+        )
 
 
-# -----------------------------------
+# -------------------------------------------------
 # OBJECT TRACKER
-# -----------------------------------
+# -------------------------------------------------
 
 class ObjectTracker:
 
-    def __init__(self):
+    def __init__(self, drivers):
 
+        self.drivers = drivers
         self.tracks = {}
+
         self.next_id = 1
 
     def update(self, detections):
 
-        available_ids = set(self.tracks.keys())
-
-        # Build candidate track-detection matches.
         candidates = []
 
         for detection_index, detection in enumerate(detections):
 
             x, y, box = detection
 
-            for track_id in available_ids:
+            for track_id, track in self.tracks.items():
 
-                track = self.tracks[track_id]
+                predicted_x = track.x + track.vx
+                predicted_y = track.y + track.vy
 
                 distance = np.hypot(
-                    track.x - x,
-                    track.y - y
+                    predicted_x - x,
+                    predicted_y - y
                 )
 
                 if distance < MAX_TRACK_DISTANCE:
 
-                    candidates.append(
-                        (distance, track_id, detection_index)
-                    )
+                    candidates.append((
+                        distance,
+                        track_id,
+                        detection_index
+                    ))
 
-        candidates.sort(key=lambda item: item[0])
+        candidates.sort()
 
         matched_tracks = set()
         matched_detections = set()
 
-        # Greedy one-to-one matching.
         for distance, track_id, detection_index in candidates:
 
             if track_id in matched_tracks:
@@ -201,7 +193,6 @@ class ObjectTracker:
             matched_tracks.add(track_id)
             matched_detections.add(detection_index)
 
-        # Register unmatched detections.
         for index, detection in enumerate(detections):
 
             if index in matched_detections:
@@ -209,45 +200,47 @@ class ObjectTracker:
 
             x, y, box = detection
 
-            self.tracks[self.next_id] = TrackedObject(
+            self.tracks[self.next_id] = TrackedCar(
                 self.next_id,
                 x,
                 y,
-                box
+                box,
+                self.drivers
             )
 
             matched_tracks.add(self.next_id)
+
             self.next_id += 1
 
-        # Age unmatched tracks.
-        for track_id in list(self.tracks.keys()):
+        for track_id in list(self.tracks):
 
             if track_id not in matched_tracks:
 
-                self.tracks[track_id].missed_frames += 1
+                track = self.tracks[track_id]
 
-                if (
-                    self.tracks[track_id].missed_frames
-                    > MAX_MISSED_FRAMES
-                ):
+                track.missed_frames += 1
+
+                if track.missed_frames > MAX_MISSED_FRAMES:
 
                     del self.tracks[track_id]
 
         return self.tracks
 
 
-# -----------------------------------
+# -------------------------------------------------
 # COMPUTER VISION
-# -----------------------------------
+# -------------------------------------------------
 
 class VisionEngine:
 
     def __init__(self):
 
-        self.background = cv2.createBackgroundSubtractorMOG2(
-            history=350,
-            varThreshold=35,
-            detectShadows=False
+        self.background = (
+            cv2.createBackgroundSubtractorMOG2(
+                history=350,
+                varThreshold=35,
+                detectShadows=False
+            )
         )
 
         self.kernel = np.ones(
@@ -289,65 +282,181 @@ class VisionEngine:
 
             x, y, w, h = cv2.boundingRect(contour)
 
-            center_x = x + w / 2
-            center_y = y + h / 2
-
-            detections.append(
-                (
-                    center_x,
-                    center_y,
-                    (x, y, w, h)
-                )
-            )
+            detections.append((
+                x + w / 2,
+                y + h / 2,
+                (x, y, w, h)
+            ))
 
         return detections
 
 
-# -----------------------------------
-# RACEVISION AI APPLICATION
-# -----------------------------------
+# -------------------------------------------------
+# AUTOMATIC NUMBER RECOGNITION
+# -------------------------------------------------
+
+class NumberRecognizer:
+
+    def recognize(self, frame, tracks, drivers):
+
+        gray = cv2.cvtColor(
+            frame,
+            cv2.COLOR_BGR2GRAY
+        )
+
+        enlarged = cv2.resize(
+            gray,
+            None,
+            fx=2,
+            fy=2,
+            interpolation=cv2.INTER_CUBIC
+        )
+
+        data = pytesseract.image_to_data(
+            enlarged,
+            config=(
+                "--psm 11 "
+                "-c tessedit_char_whitelist=0123456789#"
+            ),
+            output_type=pytesseract.Output.DICT
+        )
+
+        for i, raw_text in enumerate(data["text"]):
+
+            text = re.sub(
+                r"[^0-9]",
+                "",
+                raw_text
+            )
+
+            if not text:
+                continue
+
+            if len(text) > 3:
+                continue
+
+            confidence = float(
+                data["conf"][i]
+            )
+
+            if confidence < 35:
+                continue
+
+            label_x = (
+                data["left"][i]
+                + data["width"][i] / 2
+            ) / 2
+
+            label_y = (
+                data["top"][i]
+                + data["height"][i] / 2
+            ) / 2
+
+            closest = None
+            closest_distance = OCR_MATCH_DISTANCE
+
+            for track in tracks.values():
+
+                if track.missed_frames > 0:
+                    continue
+
+                # Favor labels positioned above the object,
+                # but allow some variation in rendering.
+                dx = abs(track.x - label_x)
+                dy = track.y - label_y
+
+                if dx > 65:
+                    continue
+
+                if not (-25 <= dy <= 90):
+                    continue
+
+                distance = np.hypot(
+                    dx,
+                    dy
+                )
+
+                if distance < closest_distance:
+
+                    closest = track
+                    closest_distance = distance
+
+            if closest:
+
+                closest.assign_number(
+                    text,
+                    drivers
+                )
+
+
+# -------------------------------------------------
+# APPLICATION
+# -------------------------------------------------
 
 class RaceVisionAI:
 
     def __init__(self):
 
-        self.database = ObservationDatabase()
+        self.session_id = str(uuid.uuid4())
+
+        self.drivers = DriverManager()
+
+        self.database = DecisionDatabase()
+
+        self.behavior = BehaviorAnalyzer()
+        self.geometry = TrackGeometry()
 
         self.vision = VisionEngine()
 
-        self.tracker = ObjectTracker()
+        self.tracker = ObjectTracker(
+            self.drivers
+        )
 
-        self.selected_id = None
+        self.recognizer = NumberRecognizer()
 
         self.team_cars = []
+
+        self.selected_id = None
 
         self.frame_count = 0
 
         self.last_commit = time.monotonic()
+        self.last_observation = 0
 
-        self.window_name = "RaceVisionAI"
+        self.interaction_cooldowns = {}
 
-    def configure_team(self):
+        self.window_name = "RaceVisionAI V0.2"
+
+    def configure(self):
 
         print()
         print("=" * 45)
-        print("            RACEVISION AI")
-        print("       Computer Vision V0.1")
+        print("           RACEVISION AI")
+        print("       DRIVER INTELLIGENCE")
         print("=" * 45)
 
-        user_input = input(
-            "\nEnter team car numbers (example 24,48,9): "
+        response = input(
+            "\nEnter team car numbers (24,48,9): "
         )
 
         self.team_cars = [
-            car.strip().lstrip("#")
-            for car in user_input.split(",")
-            if car.strip()
+            x.strip().lstrip("#")
+            for x in response.split(",")
+            if x.strip()
         ][:3]
 
         print()
-        print("Team cars:", self.team_cars)
+        print("Team:", self.team_cars)
+        print("Automatic number recognition enabled.")
+        print("Manual assignment remains available.")
         print()
+
+    def is_team_car(self, track):
+
+        return (
+            track.car_number is not None
+            and track.car_number in self.team_cars
+        )
 
     def mouse_callback(
         self,
@@ -361,10 +470,10 @@ class RaceVisionAI:
         if event != cv2.EVENT_LBUTTONDOWN:
             return
 
-        closest_id = None
-        closest_distance = 50
+        closest = None
+        distance_limit = 50
 
-        for track_id, track in self.tracker.tracks.items():
+        for track in self.tracker.tracks.values():
 
             if track.missed_frames > 0:
                 continue
@@ -374,23 +483,16 @@ class RaceVisionAI:
                 track.y - y
             )
 
-            if distance < closest_distance:
+            if distance < distance_limit:
 
-                closest_distance = distance
-                closest_id = track_id
+                closest = track
+                distance_limit = distance
 
-        self.selected_id = closest_id
-
-        if closest_id is not None:
-
-            print(
-                f"Selected track T{closest_id}"
-            )
+        self.selected_id = (
+            closest.id if closest else None
+        )
 
     def assign_team_car(self, index):
-
-        if self.selected_id is None:
-            return
 
         if index >= len(self.team_cars):
             return
@@ -399,22 +501,89 @@ class RaceVisionAI:
             self.selected_id
         )
 
-        if track is None:
+        if not track:
             return
 
-        car_number = self.team_cars[index]
-
-        track.car_number = car_number
+        track.assign_number(
+            self.team_cars[index],
+            self.drivers,
+            manual=True
+        )
 
         print(
-            f"Assigned T{track.id} to car #{car_number}"
+            f"T{track.id} assigned #{track.car_number}"
         )
+
+
+    def analyze(self, tracks):
+
+        for track in tracks.values():
+
+            if track.missed_frames > 0:
+                continue
+
+            if track.age < 4:
+                continue
+
+            decision = self.geometry.analyze_track(track)
+
+            if decision is None:
+                track.current_behavior = "OFF_TRACK_OR_UNKNOWN"
+                continue
+
+            if decision == "OBSERVING":
+                continue
+
+            track.current_behavior = decision
+
+            if self.behavior.should_record(
+                track.id,
+                decision
+            ):
+
+                self.database.save_decision(
+                    self.session_id,
+                    track,
+                    decision
+                )
+
+                self.behavior.record_count(
+                    track.id,
+                    decision
+                )
+
+    def record(self, tracks):
+
+        now = time.monotonic()
+
+        if now - self.last_observation < 0.25:
+            return
+
+        self.last_observation = now
+
+        for track in tracks.values():
+
+            if track.missed_frames > 0:
+                continue
+
+            self.database.save_driver(
+                self.session_id,
+                track,
+                self.is_team_car(track)
+            )
+
+            self.database.save_observation(
+                self.session_id,
+                track
+            )
 
     def draw(self, frame, tracks, fps):
 
         display = frame.copy()
 
-        for track_id, track in tracks.items():
+        height, width = display.shape[:2]
+
+        for track in tracks.values():
 
             if track.missed_frames > 0:
                 continue
@@ -423,10 +592,10 @@ class RaceVisionAI:
 
             color = (0, 255, 0)
 
-            if track.car_number in self.team_cars:
+            if self.is_team_car(track):
                 color = (0, 0, 255)
 
-            if track_id == self.selected_id:
+            if track.id == self.selected_id:
                 color = (0, 255, 255)
 
             cv2.rectangle(
@@ -452,108 +621,114 @@ class RaceVisionAI:
                 1
             )
 
-            cv2.circle(
-                display,
-                (
-                    int(track.x),
-                    int(track.y)
-                ),
-                3,
-                color,
-                -1
-            )
-
-        # Main information overlay.
+        # Main status panel.
         cv2.rectangle(
             display,
             (5, 5),
-            (360, 105),
+            (min(355, width - 1), 110),
             (20, 20, 20),
             -1
         )
 
-        cv2.putText(
-            display,
+        active = [
+            t for t in tracks.values()
+            if t.missed_frames == 0
+        ]
+
+        identified = sum(
+            t.car_number is not None
+            for t in active
+        )
+
+        team_found = sum(
+            self.is_team_car(t)
+            for t in active
+        )
+
+        info = [
             f"RACEVISION AI V{VERSION}",
-            (15, 28),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (255, 255, 255),
-            2
-        )
-
-        active_count = sum(
-            track.missed_frames == 0
-            for track in tracks.values()
-        )
-
-        cv2.putText(
-            display,
-            f"Tracked Objects: {active_count}",
-            (15, 52),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            (0, 255, 0),
-            1
-        )
-
-        cv2.putText(
-            display,
+            f"Objects: {len(active)} | IDs: {identified}",
+            f"Team cars visible: {team_found}",
             f"FPS: {fps:.1f}",
-            (15, 75),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            (255, 255, 255),
-            1
-        )
+            "Click: select | 1-3: assign | Q: quit"
+        ]
 
-        cv2.putText(
-            display,
-            "Click: select | 1-3: assign | Q: quit",
-            (15, 96),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.4,
-            (255, 255, 255),
-            1
-        )
+        for index, line in enumerate(info):
 
-        # Selected object information.
+            cv2.putText(
+                display,
+                line,
+                (15, 25 + index * 20),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.43,
+                (255, 255, 255),
+                1
+            )
+
+        # Selected driver information.
         selected = tracks.get(
             self.selected_id
         )
 
-        if selected is not None:
+        if selected:
 
-            height, width = display.shape[:2]
+            panel_width = min(335, width)
+            left = width - panel_width
 
-            panel_width = min(285, width)
-            panel_left = width - panel_width
+            panel_height = min(320, height)
 
             cv2.rectangle(
                 display,
-                (panel_left, 5),
-                (width - 5, 145),
-                (30, 30, 30),
+                (left, 115),
+                (width - 1, min(height - 1, 115 + panel_height)),
+                (25, 25, 25),
                 -1
             )
 
+            decisions = (
+                self.database.get_decisions(
+                    self.session_id,
+                    selected.id,
+                    limit=6
+                )
+            )
+
             lines = [
-                f"SELECTED: T{selected.id}",
-                f"Car: #{selected.car_number or 'Unknown'}",
-                f"X: {selected.x:.1f}",
-                f"Y: {selected.y:.1f}",
-                f"VX: {selected.vx:.2f} px/frame",
-                f"VY: {selected.vy:.2f} px/frame"
+                "DRIVER INTELLIGENCE",
+                f"Track: T{selected.id}",
+                f"Car: #{selected.car_number or '?'}",
+                f"Name: {selected.driver_name}",
+                f"Identity: {selected.identity_source}",
+                f"Team: {'YES' if self.is_team_car(selected) else 'NO'}",
+                f"Behavior: {selected.current_behavior}",
+                f"Sector: {getattr(selected, 'track_sector', 'UNKNOWN')}",
+                f"Lane: {getattr(selected, 'racing_lane', 'UNKNOWN')}",
+                f"Lane pos: {getattr(selected, 'lane_position', 0.0):.2f}",
+                f"Lap progress: {getattr(selected, 'track_progress', 0.0)*100:.1f}%",
+                f"Decisions: {self.database.get_decision_count(self.session_id, selected.id)}",
+                "",
+                "RECENT OBSERVATIONS:"
             ]
 
+            for decision, timestamp in decisions:
+
+                lines.append(
+                    f"{timestamp[11:19]} {decision}"
+                )
+
             for index, line in enumerate(lines):
+
+                py = 135 + index * 20
+
+                if py >= height - 5:
+                    break
 
                 cv2.putText(
                     display,
                     line,
-                    (panel_left + 10, 25 + index * 21),
+                    (left + 10, py),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45,
+                    0.40,
                     (255, 255, 255),
                     1
                 )
@@ -562,16 +737,11 @@ class RaceVisionAI:
 
     def run(self):
 
-        self.configure_team()
+        self.configure()
 
         with mss.mss() as capture:
 
             monitor = capture.monitors[1]
-
-            print("Capturing primary display.")
-            print("Select the simulator racing area.")
-            print("Press ENTER after selecting the region.")
-            print()
 
             screenshot = np.array(
                 capture.grab(monitor)
@@ -581,6 +751,9 @@ class RaceVisionAI:
                 screenshot,
                 cv2.COLOR_BGRA2BGR
             )
+
+            print("Select the racing area.")
+            print("Press ENTER when finished.")
 
             roi = cv2.selectROI(
                 "Select Racing Area",
@@ -596,8 +769,16 @@ class RaceVisionAI:
             x, y, w, h = map(int, roi)
 
             if w <= 0 or h <= 0:
+                print("No region selected.")
+                return
 
-                print("No capture region selected.")
+            # Calibrate the visible racetrack.
+            # This uses pixels only, never simulator data.
+
+            racing_image = screenshot[y:y+h, x:x+w].copy()
+
+            if not self.geometry.calibrate(racing_image):
+                print("Track calibration cancelled.")
                 return
 
             region = {
@@ -617,12 +798,12 @@ class RaceVisionAI:
                 self.mouse_callback
             )
 
+            last_frame = time.monotonic()
+
             print()
-            print("RaceVisionAI tracking started.")
+            print("RaceVisionAI V0.2 running.")
             print("Press Q to quit.")
             print()
-
-            last_frame_time = time.monotonic()
 
             while True:
 
@@ -635,30 +816,39 @@ class RaceVisionAI:
                     cv2.COLOR_BGRA2BGR
                 )
 
-                detections = self.vision.detect(frame)
+                detections = self.vision.detect(
+                    frame
+                )
 
                 tracks = self.tracker.update(
                     detections
                 )
 
+                # Automatic number recognition.
+                if self.frame_count % OCR_INTERVAL == 0:
+
+                    self.recognizer.recognize(
+                        frame,
+                        tracks,
+                        self.drivers
+                    )
+
+                # Driver behavior observations.
+                self.analyze(tracks)
+
+                # Save driver positions and identities.
+                self.record(tracks)
+
                 now = time.monotonic()
 
-                elapsed = max(
-                    now - last_frame_time,
+                fps = 1.0 / max(
+                    now - last_frame,
                     0.0001
                 )
 
-                fps = 1.0 / elapsed
-                last_frame_time = now
+                last_frame = now
 
-                # Record visible tracks.
-                for track in tracks.values():
-
-                    if track.missed_frames == 0:
-                        self.database.record(track)
-
-                # Periodic database commit.
-                if now - self.last_commit >= 1.0:
+                if now - self.last_commit >= 1:
 
                     self.database.commit()
                     self.last_commit = now
@@ -685,32 +875,30 @@ class RaceVisionAI:
                     ord("3")
                 ):
 
-                    index = key - ord("1")
-                    self.assign_team_car(index)
+                    self.assign_team_car(
+                        key - ord("1")
+                    )
 
                 self.frame_count += 1
 
-        self.database.close()
+        print("RaceVisionAI stopped.")
 
+    def close(self):
+
+        self.database.close()
         cv2.destroyAllWindows()
 
-        print()
-        print("RaceVisionAI stopped.")
-        print("Observations saved to:")
-        print(DATABASE_PATH)
 
-
-# -----------------------------------
+# -------------------------------------------------
 # ENTRY POINT
-# -----------------------------------
+# -------------------------------------------------
 
 if __name__ == "__main__":
 
-    application = RaceVisionAI()
+    app = RaceVisionAI()
 
     try:
-        application.run()
+        app.run()
 
     finally:
-        application.database.close()
-        cv2.destroyAllWindows()
+        app.close()
