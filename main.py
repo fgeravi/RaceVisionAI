@@ -1,23 +1,43 @@
 """
-RaceVisionAI V0.4
-Visual Tracking and Manual Lane Calibration
+RaceVisionAI V0.6.1
+OCR Recovery and Advanced Vehicle Tracking
 
 Features:
 - Independent screen capture
 - Moving-object detection
-- Full NASCAR roster support
-- Persistent OCR-confirmed identities
-- Protected manual identities
-- Duplicate number protection
-- More conservative object tracking
-- Basic overlap/occlusion handling
-- Manual three-lane calibration
-- Lane overlay toggle (L)
+- Full NASCAR Cup Series roster
+- Appearance-assisted vehicle tracking
+- Velocity-based motion prediction
+- Bounding-box consistency checks
+- Ambiguous overlap detection
+- Conservative vehicle reacquisition
+- Persistent NASCAR identities
+- Protected manual identification
+- Duplicate-number protection
+- Improved per-vehicle OCR
+- Multiple OCR preprocessing methods
+- Background OCR processing
+- Faster initial driver identification
+- Tracking confidence and recovery
+- Uncertain-decision suppression
+- 16-point oval lane calibration
+- Lane overlay toggle
 - Pit entry and exit detection
-- SQLite decision history
+- SQLite observations and decisions
 - External information dashboard
+- OCR debugging and statistics
 
-No simulator telemetry is accessed.
+IMPORTANT:
+
+RaceVisionAI observes captured video frames only.
+
+It does not read simulator telemetry.
+
+Driver identities are determined through visual OCR
+or explicit manual identification.
+
+Tracking confidence is a heuristic, not a calibrated
+probability of correct vehicle identity.
 """
 
 import cv2
@@ -27,8 +47,11 @@ import pytesseract
 import time
 import uuid
 import re
+import math
 
+from pathlib import Path
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 
 from intelligence.drivers import DriverManager
 from intelligence.behavior import BehaviorAnalyzer
@@ -46,29 +69,251 @@ from database.decisions import DecisionDatabase
 
 
 # ============================================================
-# CONFIGURATION
+# VERSION
 # ============================================================
 
-VERSION = "0.4"
+VERSION = "0.6.2"
 
-MIN_OBJECT_AREA = 90
-MAX_TRACK_DISTANCE = 65
-MAX_MISSED_FRAMES = 30
 
-OCR_INTERVAL = 10
-OCR_MATCH_DISTANCE = 45
-OCR_MIN_CONFIDENCE = 40
-OCR_CONFIRMATION_VOTES = 3
+# ============================================================
+# DETECTION CONFIGURATION
+# ============================================================
 
-# Reject unusually large moving-object detections.
-# These are often merged cars or interface changes.
+MIN_OBJECT_AREA = 75
 
 MAX_OBJECT_WIDTH = 85
 MAX_OBJECT_HEIGHT = 85
 
-# Do not record movements when tracking is uncertain.
+MAX_TRACK_DISTANCE = 65
+MAX_MISSED_FRAMES = 35
 
-MIN_STABLE_FRAMES = 5
+
+# PERSISTENT_TRACKING_V063
+
+# Identified vehicles survive longer detection gaps.
+IDENTIFIED_HOLD_FRAMES = 240
+
+# Unknown objects expire much sooner.
+UNKNOWN_HOLD_FRAMES = 30
+
+# Show temporary estimated positions.
+SHOW_PREDICTED_TRACKS = True
+
+
+MIN_STABLE_FRAMES = 6
+
+
+# ============================================================
+# TRACKING CONFIDENCE
+# ============================================================
+
+MIN_RECORD_CONFIDENCE = 0.75
+
+MATCH_CONFIDENCE_GAIN = 0.07
+MISSING_CONFIDENCE_LOSS = 0.12
+
+RECOVERY_CONFIDENCE = 0.55
+
+TRACK_CONFIRM_FRAMES = 4
+
+UNCERTAIN_RECOVERY_FRAMES = 8
+
+
+# ============================================================
+# APPEARANCE MATCHING
+# ============================================================
+
+APPEARANCE_WEIGHT = 25.0
+SIZE_WEIGHT = 12.0
+DISTANCE_WEIGHT = 1.0
+
+MAX_APPEARANCE_DISTANCE = 0.65
+
+APPEARANCE_UPDATE_RATE = 0.12
+
+MATCH_AMBIGUITY_MARGIN = 7.0
+
+
+# ============================================================
+# OCR CONFIGURATION
+# ============================================================
+
+# OCR can begin before a track becomes eligible
+# for decision recording.
+
+OCR_MIN_STABLE_FRAMES = 3
+
+# Run OCR when the worker is available, subject
+# to this minimum time between submissions.
+
+OCR_INTERVAL_SECONDS = 0.20
+
+OCR_MIN_TESSERACT_CONFIDENCE = 35
+
+OCR_CONFIRMATION_VOTES = 3
+
+# Additional pixels around detected vehicles.
+
+OCR_CROP_PADDING = 18
+
+# Limit the number of crops processed in one batch.
+# Smaller batches help prevent long OCR delays.
+
+OCR_MAX_TRACKS_PER_SCAN = 6
+
+# Reject results from old frames.
+
+OCR_MAX_RESULT_AGE = 1.5
+
+OCR_RESULT_MAX_DISTANCE = 100
+
+# A confirmed OCR identity requires enough
+# support relative to competing OCR candidates.
+
+OCR_VOTE_MARGIN = 2
+
+# Diagnostic reporting interval.
+
+DEBUG_INTERVAL_SECONDS = 5.0
+
+
+# ============================================================
+# UTILITY FUNCTIONS
+# ============================================================
+
+def clamp(value, minimum, maximum):
+
+    return max(
+        minimum,
+        min(maximum, value)
+    )
+
+
+def distance_between(a, b):
+
+    return math.hypot(
+        a[0] - b[0],
+        a[1] - b[1]
+    )
+
+
+def box_area(box):
+
+    return max(
+        1,
+        box[2] * box[3]
+    )
+
+
+def box_iou(box_a, box_b):
+
+    ax, ay, aw, ah = box_a
+    bx, by, bw, bh = box_b
+
+    left = max(ax, bx)
+    top = max(ay, by)
+
+    right = min(
+        ax + aw,
+        bx + bw
+    )
+
+    bottom = min(
+        ay + ah,
+        by + bh
+    )
+
+    intersection = (
+        max(0, right - left)
+        * max(0, bottom - top)
+    )
+
+    union = (
+        box_area(box_a)
+        + box_area(box_b)
+        - intersection
+    )
+
+    if union <= 0:
+        return 0.0
+
+    return intersection / union
+
+
+# ============================================================
+# APPEARANCE EXTRACTION
+# ============================================================
+
+def extract_appearance(frame, box):
+
+    x, y, w, h = box
+
+    height, width = frame.shape[:2]
+
+    x1 = max(0, int(x))
+    y1 = max(0, int(y))
+
+    x2 = min(width, int(x + w))
+    y2 = min(height, int(y + h))
+
+    if x2 <= x1 or y2 <= y1:
+        return None
+
+    crop = frame[y1:y2, x1:x2]
+
+    if crop.size == 0:
+        return None
+
+    hsv = cv2.cvtColor(
+        crop,
+        cv2.COLOR_BGR2HSV
+    )
+
+    mask = cv2.inRange(
+        hsv,
+        np.array([0, 40, 45]),
+        np.array([179, 255, 255])
+    )
+
+    if cv2.countNonZero(mask) < 5:
+        mask = None
+
+    hist = cv2.calcHist(
+        [hsv],
+        [0, 1],
+        mask,
+        [16, 8],
+        [0, 180, 0, 256]
+    )
+
+    cv2.normalize(
+        hist,
+        hist,
+        alpha=1.0,
+        norm_type=cv2.NORM_L1
+    )
+
+    return hist.flatten().astype(
+        np.float32
+    )
+
+
+def appearance_distance(hist_a, hist_b):
+
+    if hist_a is None or hist_b is None:
+        return 0.35
+
+    score = cv2.compareHist(
+        hist_a.astype(np.float32),
+        hist_b.astype(np.float32),
+        cv2.HISTCMP_BHATTACHARYYA
+    )
+
+    return clamp(
+        float(score),
+        0.0,
+        1.0
+    )
 
 
 # ============================================================
@@ -77,77 +322,340 @@ MIN_STABLE_FRAMES = 5
 
 class TrackedCar:
 
-    def __init__(self, track_id, x, y, box, drivers):
+    def __init__(
+        self,
+        track_id,
+        x,
+        y,
+        box,
+        drivers,
+        appearance=None
+    ):
 
         self.id = track_id
 
-        self.x = x
-        self.y = y
+        # ----------------------------------------------------
+        # POSITION
+        # ----------------------------------------------------
+
+        self.x = float(x)
+        self.y = float(y)
 
         self.vx = 0.0
         self.vy = 0.0
 
         self.box = box
 
+        self.appearance = appearance
+
+        # ----------------------------------------------------
+        # TRACKING STATE
+        # ----------------------------------------------------
+
         self.missed_frames = 0
-        self.age = 0
-        self.stable_frames = 0
+
+        self.age = 1
+        self.stable_frames = 1
+
+        self.tracking_status = "NEW"
+
+        self.confidence = 0.35
+
+        self.uncertain_frames = 0
+
+        self.was_occluded = False
+
+        # Incremented whenever tracking is lost.
+        # Prevents delayed OCR from being applied
+        # after an uncertain reacquisition.
+
+        self.tracking_epoch = 0
+
+        # ----------------------------------------------------
+        # NASCAR IDENTITY
+        # ----------------------------------------------------
 
         self.car_number = None
+
         self.number_votes = Counter()
 
-        self.driver_name = drivers.get_driver_name(
-            track_id
+        self.driver_name = (
+            drivers.get_driver_name(track_id)
         )
 
         self.identity_source = "PLACEHOLDER"
+
         self.identity_confirmed = False
 
+        # ----------------------------------------------------
+        # BEHAVIOR
+        # ----------------------------------------------------
+
         self.current_behavior = "UNKNOWN"
-        self.tracking_status = "NEW"
+
+        # ----------------------------------------------------
+        # HISTORY
+        # ----------------------------------------------------
 
         self.history = deque(maxlen=100)
+
         self.history.append((x, y))
 
-    def update(self, x, y, box):
+    # ========================================================
+    # MOTION PREDICTION
+    # ========================================================
+
+    def predict(self):
+
+        steps = min(
+            self.missed_frames + 1,
+            8
+        )
+
+        decay = 0.85 ** self.missed_frames
+
+        predicted_x = (
+            self.x + self.vx * steps * decay
+        )
+
+        predicted_y = (
+            self.y + self.vy * steps * decay
+        )
+
+        return predicted_x, predicted_y
+
+    # ========================================================
+    # UPDATE POSITION
+    # ========================================================
+
+    def update(
+        self,
+        x,
+        y,
+        box,
+        appearance=None
+    ):
 
         dx = x - self.x
         dy = y - self.y
 
-        movement = np.hypot(dx, dy)
-
-        # Reject sudden jumps that could indicate
-        # a detection switching to another car.
+        movement = math.hypot(dx, dy)
 
         if movement > MAX_TRACK_DISTANCE:
             return False
 
-        self.vx = dx
-        self.vy = dy
+        was_missing = self.missed_frames > 0
 
-        self.x = x
-        self.y = y
+        if was_missing:
+
+            elapsed_frames = (
+                self.missed_frames + 1
+            )
+
+            measured_vx = dx / elapsed_frames
+            measured_vy = dy / elapsed_frames
+
+        else:
+
+            measured_vx = dx
+            measured_vy = dy
+
+        # ----------------------------------------------------
+        # SMOOTH VELOCITY
+        # ----------------------------------------------------
+
+        self.vx = (
+            0.65 * self.vx
+            + 0.35 * measured_vx
+        )
+
+        self.vy = (
+            0.65 * self.vy
+            + 0.35 * measured_vy
+        )
+
+        # ----------------------------------------------------
+        # POSITION
+        # ----------------------------------------------------
+
+        self.x = float(x)
+        self.y = float(y)
 
         self.box = box
 
         self.age += 1
+
         self.missed_frames = 0
-        self.stable_frames += 1
 
-        self.tracking_status = "TRACKING"
+        # ----------------------------------------------------
+        # APPEARANCE
+        # ----------------------------------------------------
 
-        self.history.append((x, y))
+        if appearance is not None:
+
+            if self.appearance is None:
+
+                self.appearance = appearance.copy()
+
+            elif not was_missing:
+
+                self.appearance = (
+                    (1.0 - APPEARANCE_UPDATE_RATE)
+                    * self.appearance
+                    + APPEARANCE_UPDATE_RATE
+                    * appearance
+                )
+
+        # ----------------------------------------------------
+        # RECOVERY
+        # ----------------------------------------------------
+
+        if was_missing:
+
+            self.was_occluded = True
+
+            self.tracking_status = "RECOVERING"
+
+            self.confidence = min(
+                self.confidence,
+                RECOVERY_CONFIDENCE
+            )
+
+            self.stable_frames = 1
+
+            self.uncertain_frames = (
+                UNCERTAIN_RECOVERY_FRAMES
+            )
+
+            # Old OCR votes should not confirm a
+            # potentially different physical car.
+
+            self.number_votes.clear()
+
+        else:
+
+            self.stable_frames += 1
+
+            if self.uncertain_frames > 0:
+
+                self.uncertain_frames -= 1
+
+                self.tracking_status = "RECOVERING"
+
+            else:
+
+                # Important V0.6.1 fix:
+                # Confidence can increase again once
+                # the recovery window has passed.
+
+                self.confidence = clamp(
+                    self.confidence
+                    + MATCH_CONFIDENCE_GAIN,
+                    0.0,
+                    1.0
+                )
+
+                if (
+                    self.stable_frames
+                    >= TRACK_CONFIRM_FRAMES
+                ):
+
+                    self.tracking_status = "TRACKING"
+
+                else:
+
+                    self.tracking_status = "NEW"
+
+        self.history.append(
+            (self.x, self.y)
+        )
 
         return True
 
+    # ========================================================
+    # MARK MISSING
+    # ========================================================
+
     def mark_missing(self):
 
+        if self.missed_frames == 0:
+
+            self.tracking_epoch += 1
+
+            self.number_votes.clear()
+
         self.missed_frames += 1
+
         self.stable_frames = 0
+
+        self.confidence = clamp(
+            self.confidence
+            - MISSING_CONFIDENCE_LOSS,
+            0.0,
+            1.0
+        )
 
         self.tracking_status = "OCCLUDED"
 
-    def assign_number(self, number, drivers, manual=False):
+        self.was_occluded = True
+
+        self.uncertain_frames = (
+            UNCERTAIN_RECOVERY_FRAMES
+        )
+
+        self.current_behavior = "TRACKING_UNCERTAIN"
+
+    # ========================================================
+    # TRACK RELIABILITY
+    # ========================================================
+
+    def reliable(self):
+
+        """
+        Used for behavior recording.
+
+        This is deliberately stricter than
+        the requirements for attempting OCR.
+        """
+
+        return (
+            self.missed_frames == 0
+            and self.stable_frames >= MIN_STABLE_FRAMES
+            and self.confidence >= MIN_RECORD_CONFIDENCE
+            and self.uncertain_frames == 0
+            and self.tracking_status == "TRACKING"
+        )
+
+    # ========================================================
+    # OCR ELIGIBILITY
+    # ========================================================
+
+    def ocr_ready(self):
+
+        """
+        OCR can begin earlier than database recording.
+
+        However, recently recovered tracks remain
+        ineligible until tracking stabilizes.
+        """
+
+        return (
+            self.missed_frames == 0
+            and self.stable_frames >= OCR_MIN_STABLE_FRAMES
+            and self.uncertain_frames == 0
+            and self.tracking_status != "RECOVERING"
+        )
+
+    # ========================================================
+    # ASSIGN NASCAR NUMBER
+    # ========================================================
+
+    def assign_number(
+        self,
+        number,
+        drivers,
+        manual=False
+    ):
 
         number = normalize_number(number)
 
@@ -157,24 +665,50 @@ class TrackedCar:
         if not valid_car_number(number):
             return False
 
+        # ----------------------------------------------------
+        # MANUAL ASSIGNMENT
+        # ----------------------------------------------------
+
         if manual:
 
             self.car_number = number
-            self.driver_name = get_driver_name(number)
+
+            self.driver_name = (
+                get_driver_name(number)
+            )
+
             self.identity_source = "MANUAL"
+
             self.identity_confirmed = True
 
             self.number_votes.clear()
 
             print(
-                f"[MANUAL] T{self.id} "
-                f"#{number} {self.driver_name}"
+                f"[MANUAL ID] "
+                f"T{self.id} "
+                f"#{number} "
+                f"{self.driver_name}"
             )
 
             return True
 
+        # ----------------------------------------------------
+        # PROTECT CONFIRMED IDENTITIES
+        # ----------------------------------------------------
+
         if self.identity_confirmed:
             return False
+
+        # ----------------------------------------------------
+        # EARLY OCR ELIGIBILITY
+        # ----------------------------------------------------
+
+        if not self.ocr_ready():
+            return False
+
+        # ----------------------------------------------------
+        # VOTING
+        # ----------------------------------------------------
 
         self.number_votes[number] += 1
 
@@ -185,15 +719,37 @@ class TrackedCar:
         if votes < OCR_CONFIRMATION_VOTES:
             return False
 
+        second_votes = max(
+            (
+                count
+                for key, count in self.number_votes.items()
+                if key != best_number
+            ),
+            default=0
+        )
+
+        if votes - second_votes < OCR_VOTE_MARGIN:
+            return False
+
+        # ----------------------------------------------------
+        # CONFIRM IDENTITY
+        # ----------------------------------------------------
+
         self.car_number = best_number
-        self.driver_name = get_driver_name(best_number)
+
+        self.driver_name = (
+            get_driver_name(best_number)
+        )
 
         self.identity_source = "OCR_CONFIRMED"
+
         self.identity_confirmed = True
 
         print(
-            f"[OCR] T{self.id} "
-            f"#{best_number} {self.driver_name}"
+            f"[OCR CONFIRMED] "
+            f"T{self.id} "
+            f"#{best_number} "
+            f"{self.driver_name}"
         )
 
         return True
@@ -208,114 +764,294 @@ class ObjectTracker:
     def __init__(self, drivers):
 
         self.drivers = drivers
+
         self.tracks = {}
+
         self.next_id = 1
 
-    def update(self, detections):
+        self.last_removed = []
 
-        candidates = []
+    # ========================================================
+    # MATCH SCORE
+    # ========================================================
 
-        for detection_index, detection in enumerate(detections):
+    def match_score(
+        self,
+        track,
+        detection
+    ):
+
+        x, y, box, appearance = detection
+
+        predicted = track.predict()
+
+        position_distance = distance_between(
+            predicted,
+            (x, y)
+        )
+
+        actual_distance = distance_between(
+            (track.x, track.y),
+            (x, y)
+        )
+
+        if actual_distance > MAX_TRACK_DISTANCE:
+            return None
+
+        if position_distance > MAX_TRACK_DISTANCE:
+            return None
+
+        old_area = box_area(track.box)
+        new_area = box_area(box)
+
+        size_ratio = max(
+            old_area,
+            new_area
+        ) / max(
+            1,
+            min(old_area, new_area)
+        )
+
+        if size_ratio > 2.4:
+            return None
+
+        color_distance = appearance_distance(
+            track.appearance,
+            appearance
+        )
+
+        if (
+            track.appearance is not None
+            and appearance is not None
+            and color_distance > MAX_APPEARANCE_DISTANCE
+        ):
+
+            return None
+
+        score = (
+            DISTANCE_WEIGHT * position_distance
+            + APPEARANCE_WEIGHT * color_distance
+            + SIZE_WEIGHT * abs(
+                math.log(size_ratio)
+            )
+            + 0.15 * actual_distance
+        )
+
+        return score
+
+    # ========================================================
+    # UPDATE TRACKS
+    # ========================================================
+
+    def update(self, detections, frame):
+
+        prepared = []
+
+        for detection in detections:
 
             x, y, box = detection
 
-            for track_id, track in self.tracks.items():
+            appearance = extract_appearance(
+                frame,
+                box
+            )
 
-                # Constant-velocity prediction.
-                # Dampen velocity when temporarily missing.
+            prepared.append(
+                (x, y, box, appearance)
+            )
 
-                damping = 0.7 ** track.missed_frames
+        candidates = []
 
-                predicted_x = (
-                    track.x + track.vx * damping
+        track_options = {}
+        detection_options = {}
+
+        for track_id, track in self.tracks.items():
+
+            for index, detection in enumerate(
+                prepared
+            ):
+
+                score = self.match_score(
+                    track,
+                    detection
                 )
 
-                predicted_y = (
-                    track.y + track.vy * damping
-                )
-
-                distance = np.hypot(
-                    predicted_x - x,
-                    predicted_y - y
-                )
-
-                if distance >= MAX_TRACK_DISTANCE:
+                if score is None:
                     continue
 
-                # Penalize large jumps from actual position.
-
-                actual_distance = np.hypot(
-                    track.x - x,
-                    track.y - y
+                candidates.append(
+                    (score, track_id, index)
                 )
 
-                score = (
-                    distance
-                    + 0.2 * actual_distance
-                )
-
-                candidates.append((
-                    score,
+                track_options.setdefault(
                     track_id,
-                    detection_index
-                ))
+                    []
+                ).append(score)
+
+                detection_options.setdefault(
+                    index,
+                    []
+                ).append(score)
 
         candidates.sort()
 
         matched_tracks = set()
         matched_detections = set()
 
-        for score, track_id, detection_index in candidates:
+        ambiguous_tracks = set()
+        ambiguous_detections = set()
+
+        # ----------------------------------------------------
+        # DETECT AMBIGUOUS ASSOCIATIONS
+        # ----------------------------------------------------
+
+        for track_id, scores in track_options.items():
+
+            if len(scores) < 2:
+                continue
+
+            scores.sort()
+
+            if (
+                scores[1] - scores[0]
+                < MATCH_AMBIGUITY_MARGIN
+            ):
+
+                ambiguous_tracks.add(track_id)
+
+        for index, scores in detection_options.items():
+
+            if len(scores) < 2:
+                continue
+
+            scores.sort()
+
+            if (
+                scores[1] - scores[0]
+                < MATCH_AMBIGUITY_MARGIN
+            ):
+
+                ambiguous_detections.add(index)
+
+        # ----------------------------------------------------
+        # MATCH UNAMBIGUOUS OBJECTS
+        # ----------------------------------------------------
+
+        for score, track_id, index in candidates:
 
             if track_id in matched_tracks:
                 continue
 
-            if detection_index in matched_detections:
+            if index in matched_detections:
                 continue
 
-            x, y, box = detections[detection_index]
+            if track_id in ambiguous_tracks:
+                continue
 
-            if self.tracks[track_id].update(x, y, box):
+            if index in ambiguous_detections:
+                continue
+
+            x, y, box, appearance = prepared[index]
+
+            track = self.tracks[track_id]
+
+            updated = track.update(
+                x,
+                y,
+                box,
+                appearance
+            )
+
+            if updated:
 
                 matched_tracks.add(track_id)
-                matched_detections.add(detection_index)
+                matched_detections.add(index)
 
-        # Add newly detected objects.
+        # ----------------------------------------------------
+        # MISSING TRACKS
+        # ----------------------------------------------------
 
-        for index, detection in enumerate(detections):
+        removed = []
+
+        for track_id in list(self.tracks):
+
+            if track_id in matched_tracks:
+                continue
+
+            track = self.tracks[track_id]
+
+            track.mark_missing()
+
+            hold_frames = (
+                IDENTIFIED_HOLD_FRAMES
+                if getattr(track, "car_number", None) is not None
+                else UNKNOWN_HOLD_FRAMES
+            )
+
+            if track.missed_frames > hold_frames:
+
+                removed.append(track_id)
+
+                del self.tracks[track_id]
+
+        self.last_removed = removed
+
+        # ----------------------------------------------------
+        # NEW TRACKS
+        # ----------------------------------------------------
+
+        for index, detection in enumerate(prepared):
 
             if index in matched_detections:
                 continue
 
-            x, y, box = detection
+            if index in ambiguous_detections:
+                continue
 
-            self.tracks[self.next_id] = TrackedCar(
+            x, y, box, appearance = detection
+
+            near_missing = False
+
+            for track in self.tracks.values():
+
+                if track.missed_frames == 0:
+                    continue
+
+                if distance_between(
+                    track.predict(),
+                    (x, y)
+                ) < 25:
+
+                    near_missing = True
+                    break
+
+            if near_missing:
+                continue
+
+            track = TrackedCar(
                 self.next_id,
                 x,
                 y,
                 box,
-                self.drivers
+                self.drivers,
+                appearance
             )
 
-            matched_tracks.add(self.next_id)
+            self.tracks[self.next_id] = track
+
             self.next_id += 1
-
-        # Keep temporarily missing tracks alive.
-
-        for track_id in list(self.tracks):
-
-            if track_id not in matched_tracks:
-
-                track = self.tracks[track_id]
-                track.mark_missing()
-
-                if track.missed_frames > MAX_MISSED_FRAMES:
-
-                    del self.tracks[track_id]
 
         return self.tracks
 
-    def number_in_use(self, number, exclude_id=None):
+    # ========================================================
+    # DUPLICATE NUMBER PROTECTION
+    # ========================================================
+
+    def number_in_use(
+        self,
+        number,
+        exclude_id=None
+    ):
 
         number = normalize_number(number)
 
@@ -338,13 +1074,22 @@ class VisionEngine:
 
     def __init__(self):
 
-        self.background = cv2.createBackgroundSubtractorMOG2(
-            history=250,
-            varThreshold=30,
-            detectShadows=False
+        self.background = (
+            cv2.createBackgroundSubtractorMOG2(
+                history=250,
+                varThreshold=30,
+                detectShadows=False
+            )
         )
 
-        self.kernel = np.ones((3, 3), np.uint8)
+        self.kernel = np.ones(
+            (3, 3),
+            dtype=np.uint8
+        )
+
+    # ========================================================
+    # DETECT MOVING OBJECTS
+    # ========================================================
 
     def detect(self, frame):
 
@@ -378,15 +1123,17 @@ class VisionEngine:
             if area < MIN_OBJECT_AREA:
                 continue
 
-            x, y, w, h = cv2.boundingRect(contour)
-
-            # Large blobs frequently correspond to
-            # multiple cars merging into one detection.
+            x, y, w, h = cv2.boundingRect(
+                contour
+            )
 
             if (
                 w > MAX_OBJECT_WIDTH
                 or h > MAX_OBJECT_HEIGHT
             ):
+                continue
+
+            if w < 5 or h < 5:
                 continue
 
             detections.append((
@@ -398,13 +1145,61 @@ class VisionEngine:
         return detections
 
 
+
 # ============================================================
-# NUMBER RECOGNITION
+# BACKGROUND NUMBER RECOGNITION - V0.6.2
 # ============================================================
 
 class NumberRecognizer:
 
-    def recognize(self, frame, tracks, drivers, tracker):
+    """
+    Restores V0.3-style full-frame OCR.
+
+    Unlike V0.6.1, this scans the complete racing
+    image once rather than processing many vehicle
+    crops with multiple Tesseract calls.
+
+    OCR runs in a background worker.
+
+    Recognized numbers are associated with vehicle
+    positions captured at the same time as the image.
+
+    Tracking epochs protect against assigning OCR
+    results after a vehicle was lost and reacquired.
+    """
+
+    def __init__(self):
+
+        self.executor = ThreadPoolExecutor(
+            max_workers=1
+        )
+
+        self.future = None
+
+        self.last_submit = 0.0
+
+        self.scan_interval = 0.5
+
+        self.total_scans = 0
+        self.total_crops = 0
+
+        self.raw_readings = 0
+        self.valid_readings = 0
+
+        self.accepted_votes = 0
+        self.confirmed = 0
+
+        self.rejected_stale = 0
+        self.rejected_tracking = 0
+
+        self.last_debug = time.monotonic()
+
+    # ========================================================
+    # FULL-FRAME OCR WORKER
+    # ========================================================
+
+    @staticmethod
+    def scan_frame(frame, snapshots, captured_at):
 
         gray = cv2.cvtColor(
             frame,
@@ -428,13 +1223,25 @@ class NumberRecognizer:
             output_type=pytesseract.Output.DICT
         )
 
-        candidates = []
+        readings = []
+
+        raw_count = 0
+        valid_count = 0
 
         for i, raw_text in enumerate(data["text"]):
 
-            text = re.sub(r"[^0-9]", "", raw_text)
+            text = re.sub(
+                r"[^0-9]",
+                "",
+                raw_text
+            )
 
-            if not text or len(text) > 3:
+            if not text:
+                continue
+
+            raw_count += 1
+
+            if len(text) > 3:
                 continue
 
             number = normalize_number(text)
@@ -443,52 +1250,93 @@ class NumberRecognizer:
                 continue
 
             try:
-                confidence = float(data["conf"][i])
+                confidence = float(
+                    data["conf"][i]
+                )
             except (ValueError, TypeError):
                 continue
 
-            if confidence < OCR_MIN_CONFIDENCE:
+            if confidence < 30:
                 continue
 
+            valid_count += 1
+
             label_x = (
-                data["left"][i] + data["width"][i] / 2
+                data["left"][i]
+                + data["width"][i] / 2
             ) / 2
 
             label_y = (
-                data["top"][i] + data["height"][i] / 2
+                data["top"][i]
+                + data["height"][i] / 2
             ) / 2
 
-            for track in tracks.values():
+            readings.append(
+                (
+                    number,
+                    confidence,
+                    label_x,
+                    label_y
+                )
+            )
 
-                if track.missed_frames > 0:
+        # Match OCR text to vehicle positions
+        # from the SAME video frame.
+
+        candidates = []
+
+        for number, confidence, label_x, label_y in readings:
+
+            for snapshot in snapshots:
+
+                track_id, x, y, epoch = snapshot
+
+                dx = abs(x - label_x)
+                dy = y - label_y
+
+                # Restore the wider matching rules
+                # used by the earlier working system.
+
+                if dx > 65:
                     continue
 
-                if track.identity_confirmed:
+                if not (-25 <= dy <= 90):
                     continue
 
-                dx = abs(track.x - label_x)
-                dy = abs(track.y - label_y)
+                distance = math.hypot(
+                    dx,
+                    dy
+                )
 
-                if dx > OCR_MATCH_DISTANCE:
+                if distance > 90:
                     continue
 
-                if dy > OCR_MATCH_DISTANCE:
-                    continue
+                candidates.append(
+                    (
+                        distance,
+                        -confidence,
+                        track_id,
+                        epoch,
+                        number
+                    )
+                )
 
-                distance = np.hypot(dx, dy)
-
-                candidates.append((
-                    distance,
-                    track.id,
-                    number
-                ))
+        # Prefer spatially close matches.
 
         candidates.sort()
 
         used_tracks = set()
         used_numbers = set()
 
-        for distance, track_id, number in candidates:
+        results = []
+
+        for (
+            distance,
+            negative_confidence,
+            track_id,
+            epoch,
+            number
+        ) in candidates:
 
             if track_id in used_tracks:
                 continue
@@ -496,9 +1344,143 @@ class NumberRecognizer:
             if number in used_numbers:
                 continue
 
+            used_tracks.add(track_id)
+            used_numbers.add(number)
+
+            results.append(
+                (
+                    track_id,
+                    epoch,
+                    number,
+                    -negative_confidence
+                )
+            )
+
+        return (
+            results,
+            raw_count,
+            valid_count,
+            captured_at
+        )
+
+    # ========================================================
+    # SUBMIT FRAME
+    # ========================================================
+
+    def submit(self, frame, tracks):
+
+        now = time.monotonic()
+
+        if now - self.last_submit < self.scan_interval:
+            return
+
+        if self.future is not None:
+            return
+
+        snapshots = []
+
+        for track in tracks.values():
+
+            if track.identity_confirmed:
+                continue
+
+            if not track.ocr_ready():
+                continue
+
+            snapshots.append(
+                (
+                    track.id,
+                    track.x,
+                    track.y,
+                    track.tracking_epoch
+                )
+            )
+
+        if not snapshots:
+            return
+
+        self.future = self.executor.submit(
+            self.scan_frame,
+            frame.copy(),
+            snapshots,
+            now
+        )
+
+        self.last_submit = now
+        self.total_scans += 1
+
+    # ========================================================
+    # PROCESS RESULTS
+    # ========================================================
+
+    def process(self, tracks, drivers, tracker):
+
+        if self.future is None:
+            return
+
+        if not self.future.done():
+            return
+
+        try:
+
+            (
+                results,
+                raw_count,
+                valid_count,
+                captured_at
+            ) = self.future.result()
+
+        except Exception as exc:
+
+            print(f"[OCR ERROR] {exc}")
+
+            self.future = None
+            return
+
+        self.future = None
+
+        self.raw_readings += raw_count
+        self.valid_readings += valid_count
+
+        # Allow more processing time than V0.6.1.
+        # Matching uses capture-time positions,
+        # not current positions.
+
+        result_age = (
+            time.monotonic() - captured_at
+        )
+
+        if result_age > 8.0:
+
+            self.rejected_stale += len(results)
+
+            return
+
+        for (
+            track_id,
+            epoch,
+            number,
+            confidence
+        ) in results:
+
             track = tracks.get(track_id)
 
             if track is None:
+
+                self.rejected_tracking += 1
+                continue
+
+            if track.identity_confirmed:
+                continue
+
+            if track.tracking_epoch != epoch:
+
+                self.rejected_tracking += 1
+                continue
+
+            if not track.ocr_ready():
+
+                self.rejected_tracking += 1
                 continue
 
             if tracker.number_in_use(
@@ -507,13 +1489,148 @@ class NumberRecognizer:
             ):
                 continue
 
-            track.assign_number(
-                number,
-                drivers
+            print(
+                f"[OCR MATCH] "
+                f"T{track.id} "
+                f"#{number} "
+                f"confidence={confidence:.0f}"
             )
 
-            used_tracks.add(track_id)
-            used_numbers.add(number)
+            confirmed = track.assign_number(
+                number,
+                drivers,
+                manual=False
+            )
+
+            self.accepted_votes += 1
+
+            if confirmed:
+
+                self.confirmed += 1
+
+                print(
+                    f"[NASCAR IDENTIFIED] "
+                    f"T{track.id} "
+                    f"#{track.car_number} "
+                    f"{track.driver_name}"
+                )
+
+    # ========================================================
+    # DEBUG STATISTICS
+    # ========================================================
+
+    def debug_stats(self, tracks):
+
+        now = time.monotonic()
+
+        if now - self.last_debug < 5.0:
+            return
+
+        self.last_debug = now
+
+        active = sum(
+            t.missed_frames == 0
+            for t in tracks.values()
+        )
+
+        eligible = sum(
+            not t.identity_confirmed and t.ocr_ready()
+            for t in tracks.values()
+        )
+
+        identified = sum(
+            t.identity_confirmed
+            for t in tracks.values()
+        )
+
+        print(
+            f"[VISION DEBUG] "
+            f"Active={active} "
+            f"OCR_Eligible={eligible} "
+            f"OCR_Batches={self.total_scans} "
+            f"Raw_Readings={self.raw_readings} "
+            f"Valid_Readings={self.valid_readings} "
+            f"Votes={self.accepted_votes} "
+            f"Identified={identified} "
+            f"Stale={self.rejected_stale} "
+            f"TrackingRejected={self.rejected_tracking}"
+        )
+
+    # ========================================================
+    # SAVE DEBUG IMAGES
+    # ========================================================
+
+    def save_debug_crops(self, frame, tracks):
+
+        folder = Path("debug/ocr")
+
+        folder.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        timestamp = int(time.time())
+
+        # Save the full racing frame, which is
+        # now what Tesseract actually receives.
+
+        cv2.imwrite(
+            str(folder / f"full_frame_{timestamp}.png"),
+            frame
+        )
+
+        count = 0
+
+        height, width = frame.shape[:2]
+
+        for track in tracks.values():
+
+            if track.missed_frames > 0:
+                continue
+
+            x, y, w, h = track.box
+
+            padding = 18
+
+            x1 = max(0, int(x - padding))
+            y1 = max(0, int(y - padding))
+
+            x2 = min(width, int(x + w + padding))
+            y2 = min(height, int(y + h + padding))
+
+            if x2 <= x1 or y2 <= y1:
+                continue
+
+            crop = frame[y1:y2, x1:x2]
+
+            cv2.imwrite(
+                str(
+                    folder
+                    / f"ocr_{timestamp}_T{track.id}.png"
+                ),
+                crop
+            )
+
+            count += 1
+
+            if count >= 12:
+                break
+
+        print(
+            f"[OCR DEBUG] Saved full frame "
+            f"and {count} vehicle crops to {folder}"
+        )
+
+    # ========================================================
+    # CLOSE
+    # ========================================================
+
+    def close(self):
+
+        self.executor.shutdown(
+            wait=True,
+            cancel_futures=True
+        )
 
 
 # ============================================================
@@ -524,30 +1641,63 @@ class RaceVisionAI:
 
     def __init__(self):
 
-        self.session_id = str(uuid.uuid4())
+        self.session_id = str(
+            uuid.uuid4()
+        )
+
+        # ----------------------------------------------------
+        # COMPONENTS
+        # ----------------------------------------------------
 
         self.drivers = DriverManager()
+
         self.database = DecisionDatabase()
+
         self.behavior = BehaviorAnalyzer()
 
         self.geometry = TrackGeometry()
+
         self.pit_detector = PitLaneDetector()
 
         self.dashboard = RaceDashboard()
+
         self.vision = VisionEngine()
 
-        self.tracker = ObjectTracker(self.drivers)
+        self.tracker = ObjectTracker(
+            self.drivers
+        )
+
         self.recognizer = NumberRecognizer()
 
+        # ----------------------------------------------------
+        # TEAM SELECTION
+        # ----------------------------------------------------
+
         self.team_cars = []
+
         self.selected_id = None
+
+        # ----------------------------------------------------
+        # SESSION
+        # ----------------------------------------------------
 
         self.frame_count = 0
 
         self.last_commit = time.monotonic()
-        self.last_observation = 0
 
-        self.window_name = "RaceVisionAI V0.4"
+        self.last_observation = 0.0
+
+        self.last_fps = 0.0
+
+        # ----------------------------------------------------
+        # DISPLAY
+        # ----------------------------------------------------
+
+        self.window_name = (
+            "RaceVisionAI V0.6.2"
+        )
+
+        self.latest_frame = None
 
     # ========================================================
     # SESSION CONFIGURATION
@@ -556,10 +1706,10 @@ class RaceVisionAI:
     def configure(self):
 
         print()
-        print("=" * 50)
-        print("RACEVISION AI V0.4")
-        print("ENHANCED VISUAL TRACKING")
-        print("=" * 50)
+        print("=" * 56)
+        print("RACEVISION AI V0.6.1")
+        print("OCR RECOVERY AND VEHICLE TRACKING")
+        print("=" * 56)
 
         response = input(
             "\nEnter team car numbers (11,23,45): "
@@ -571,28 +1721,40 @@ class RaceVisionAI:
 
             number = normalize_number(raw)
 
-            if (
-                number is None
-                or not valid_car_number(number)
-            ):
+            if number is None:
                 continue
 
-            if number not in self.team_cars:
-                self.team_cars.append(number)
+            if not valid_car_number(number):
+                continue
 
-            if len(self.team_cars) == 3:
+            if number in self.team_cars:
+                continue
+
+            self.team_cars.append(number)
+
+            if len(self.team_cars) >= 3:
                 break
 
         print()
         print("Team cars:", self.team_cars)
+        print()
+        print("Early OCR recognition enabled.")
+        print("Appearance-assisted tracking enabled.")
+        print("Background OCR enabled.")
         print("No simulator telemetry accessed.")
         print()
+
         print("Controls:")
-        print("Click: Select car")
-        print("1/2/3: Assign team car")
+        print("Click: Select vehicle")
+        print("1/2/3: Assign team identity")
         print("L: Toggle lane overlay")
+        print("D: Save OCR debug images")
         print("Q: Quit")
         print()
+
+    # ========================================================
+    # TEAM VEHICLES
+    # ========================================================
 
     def is_team_car(self, track):
 
@@ -618,6 +1780,7 @@ class RaceVisionAI:
             return
 
         closest = None
+
         best_distance = 50
 
         for track in self.tracker.tracks.values():
@@ -625,22 +1788,25 @@ class RaceVisionAI:
             if track.missed_frames > 0:
                 continue
 
-            distance = np.hypot(
-                track.x - x,
-                track.y - y
+            distance = distance_between(
+                (track.x, track.y),
+                (x, y)
             )
 
             if distance < best_distance:
 
                 closest = track
+
                 best_distance = distance
 
         self.selected_id = (
-            closest.id if closest else None
+            closest.id
+            if closest
+            else None
         )
 
     # ========================================================
-    # MANUAL TEAM ASSIGNMENT
+    # MANUAL IDENTIFICATION
     # ========================================================
 
     def assign_team_car(self, index):
@@ -665,12 +1831,27 @@ class RaceVisionAI:
             print(
                 f"#{number} already assigned."
             )
+
             return
 
         track.assign_number(
             number,
             self.drivers,
             manual=True
+        )
+
+    # ========================================================
+    # SUSPEND UNCERTAIN ANALYSIS
+    # ========================================================
+
+    def suspend_analysis(self, track):
+
+        self.geometry.reset_track(
+            track.id
+        )
+
+        track.current_behavior = (
+            "TRACKING_UNCERTAIN"
         )
 
     # ========================================================
@@ -681,13 +1862,21 @@ class RaceVisionAI:
 
         for track in tracks.values():
 
-            if track.missed_frames > 0:
+            if not track.reliable():
+
+                self.suspend_analysis(
+                    track
+                )
+
                 continue
 
-            if track.stable_frames < MIN_STABLE_FRAMES:
-                continue
+            # ------------------------------------------------
+            # PIT DETECTION
+            # ------------------------------------------------
 
-            pit_event = self.pit_detector.update(track)
+            pit_event = self.pit_detector.update(
+                track
+            )
 
             if pit_event:
 
@@ -703,7 +1892,8 @@ class RaceVisionAI:
                 )
 
                 print(
-                    f"[PIT] T{track.id} "
+                    f"[PIT] "
+                    f"T{track.id} "
                     f"#{track.car_number or '?'} "
                     f"{pit_event}"
                 )
@@ -718,25 +1908,46 @@ class RaceVisionAI:
                     pit_event or "PIT_LANE"
                 )
 
-                self.geometry.reset_track(track.id)
+                self.geometry.reset_track(
+                    track.id
+                )
+
                 continue
 
             if pit_event == "PIT_LANE_EXITED":
 
                 track.current_behavior = pit_event
-                self.geometry.reset_track(track.id)
+
+                self.geometry.reset_track(
+                    track.id
+                )
+
                 continue
 
-            decision = self.geometry.analyze_track(track)
+            # ------------------------------------------------
+            # LANE ANALYSIS
+            # ------------------------------------------------
+
+            decision = self.geometry.analyze_track(
+                track
+            )
 
             if decision is None:
-                track.current_behavior = "UNKNOWN"
+
+                track.current_behavior = (
+                    "OFF_TRACK_OR_UNKNOWN"
+                )
+
                 continue
 
             if decision == "OBSERVING":
                 continue
 
             track.current_behavior = decision
+
+            # ------------------------------------------------
+            # RECORD DECISION
+            # ------------------------------------------------
 
             if self.behavior.should_record(
                 track.id,
@@ -762,17 +1973,17 @@ class RaceVisionAI:
 
         now = time.monotonic()
 
-        if now - self.last_observation < 0.25:
+        if (
+            now - self.last_observation
+            < 0.25
+        ):
             return
 
         self.last_observation = now
 
         for track in tracks.values():
 
-            if track.missed_frames > 0:
-                continue
-
-            if track.stable_frames < MIN_STABLE_FRAMES:
+            if not track.reliable():
                 continue
 
             self.database.save_driver(
@@ -787,34 +1998,59 @@ class RaceVisionAI:
             )
 
     # ========================================================
-    # DRAW DASHBOARD
+    # DISPLAY
     # ========================================================
 
     def draw(self, frame, tracks, fps):
 
-        # Apply calibrated lane overlay.
-
-        display = self.geometry.draw_overlay(frame)
+        display = self.geometry.draw_overlay(
+            frame
+        )
 
         height, width = display.shape[:2]
 
         for track in tracks.values():
 
             if track.missed_frames > 0:
-                continue
+                if not SHOW_PREDICTED_TRACKS:
+                    continue
+                if getattr(track, "car_number", None) is None:
+                    continue
+                if track.missed_frames > IDENTIFIED_HOLD_FRAMES:
+                    continue
 
             x, y, w, h = track.box
 
+            # Green: reliable tracking
+
             color = (0, 255, 0)
 
-            if track.tracking_status == "OCCLUDED":
+            if track.missed_frames > 0:
+                color = (0, 165, 255)
+
+            # Orange: uncertain tracking
+
+            if not track.reliable():
+
                 color = (0, 140, 255)
 
-            if self.is_team_car(track):
+            # Red: selected team
+
+            if (
+                self.is_team_car(track)
+                and track.reliable()
+            ):
+
                 color = (0, 0, 255)
 
+            # Yellow: selected vehicle
+
             if track.id == self.selected_id:
+
                 color = (0, 255, 255)
+
+            if track.missed_frames > 0:
+                color = (0, 165, 255)
 
             cv2.rectangle(
                 display,
@@ -827,19 +2063,31 @@ class RaceVisionAI:
             label = f"T{track.id}"
 
             if track.car_number:
-                label += f" #{track.car_number}"
+
+                label += (
+                    f" #{track.car_number}"
+                )
+
+            label += (
+                f" {int(track.confidence * 100)}%"
+            )
 
             cv2.putText(
                 display,
                 label,
-                (x, max(15, y - 8)),
+                (
+                    x,
+                    max(15, y - 8)
+                ),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
+                0.42,
                 color,
                 1
             )
 
-        selected = tracks.get(self.selected_id)
+        selected = tracks.get(
+            self.selected_id
+        )
 
         panel = self.dashboard.render(
             height,
@@ -852,7 +2100,9 @@ class RaceVisionAI:
             fps
         )
 
-        return np.hstack((display, panel))
+        return np.hstack(
+            (display, panel)
+        )
 
     # ========================================================
     # MAIN APPLICATION
@@ -885,23 +2135,46 @@ class RaceVisionAI:
                 fromCenter=False
             )
 
-            cv2.destroyWindow("Select Racing Area")
+            cv2.destroyWindow(
+                "Select Racing Area"
+            )
 
             x, y, w, h = map(int, roi)
 
             if w <= 0 or h <= 0:
+
                 print("No region selected.")
+
                 return
 
             racing_image = screenshot[
-                y:y+h, x:x+w
+                y:y+h,
+                x:x+w
             ].copy()
 
-            if not self.geometry.calibrate(racing_image):
+            # ------------------------------------------------
+            # TRACK CALIBRATION
+            # ------------------------------------------------
+
+            if not self.geometry.calibrate(
+                racing_image
+            ):
+
                 return
 
-            if not self.pit_detector.calibrate(racing_image):
+            # ------------------------------------------------
+            # PIT CALIBRATION
+            # ------------------------------------------------
+
+            if not self.pit_detector.calibrate(
+                racing_image
+            ):
+
                 return
+
+            # ------------------------------------------------
+            # SCREEN REGION
+            # ------------------------------------------------
 
             region = {
                 "left": monitor["left"] + x,
@@ -923,10 +2196,15 @@ class RaceVisionAI:
             last_frame = time.monotonic()
 
             print()
-            print("RaceVisionAI V0.4 running.")
-            print("Press L to toggle lane overlay.")
+            print("RaceVisionAI V0.6.2 running.")
+            print("Press D to inspect OCR crops.")
+            print("Press L for lane overlay.")
             print("Press Q to quit.")
             print()
+
+            # =================================================
+            # MAIN LOOP
+            # =================================================
 
             while True:
 
@@ -939,23 +2217,85 @@ class RaceVisionAI:
                     cv2.COLOR_BGRA2BGR
                 )
 
-                detections = self.vision.detect(frame)
+                self.latest_frame = frame
 
-                tracks = self.tracker.update(detections)
+                # ------------------------------------------------
+                # DETECTION
+                # ------------------------------------------------
 
-                # OCR every 10 frames.
+                detections = self.vision.detect(
+                    frame
+                )
 
-                if self.frame_count % OCR_INTERVAL == 0:
+                # ------------------------------------------------
+                # TRACKING
+                # ------------------------------------------------
 
-                    self.recognizer.recognize(
-                        frame,
-                        tracks,
-                        self.drivers,
-                        self.tracker
+                tracks = self.tracker.update(
+                    detections,
+                    frame
+                )
+
+                # ------------------------------------------------
+                # CLEAN UP REMOVED TRACKS
+                # ------------------------------------------------
+
+                for removed_id in self.tracker.last_removed:
+
+                    self.geometry.reset_track(
+                        removed_id
                     )
 
-                self.analyze(tracks)
-                self.record(tracks)
+                    if self.selected_id == removed_id:
+
+                        self.selected_id = None
+
+                # ------------------------------------------------
+                # PROCESS COMPLETED OCR
+                # ------------------------------------------------
+
+                self.recognizer.process(
+                    tracks,
+                    self.drivers,
+                    self.tracker
+                )
+
+                # ------------------------------------------------
+                # SUBMIT NEW OCR
+                # ------------------------------------------------
+
+                self.recognizer.submit(
+                    frame,
+                    tracks
+                )
+
+                # ------------------------------------------------
+                # OCR DEBUG OUTPUT
+                # ------------------------------------------------
+
+                self.recognizer.debug_stats(
+                    tracks
+                )
+
+                # ------------------------------------------------
+                # BEHAVIOR
+                # ------------------------------------------------
+
+                self.analyze(
+                    tracks
+                )
+
+                # ------------------------------------------------
+                # DATABASE
+                # ------------------------------------------------
+
+                self.record(
+                    tracks
+                )
+
+                # ------------------------------------------------
+                # FPS
+                # ------------------------------------------------
 
                 now = time.monotonic()
 
@@ -966,10 +2306,24 @@ class RaceVisionAI:
 
                 last_frame = now
 
-                if now - self.last_commit >= 1:
+                self.last_fps = fps
+
+                # ------------------------------------------------
+                # COMMIT
+                # ------------------------------------------------
+
+                if (
+                    now - self.last_commit
+                    >= 1
+                ):
 
                     self.database.commit()
+
                     self.last_commit = now
+
+                # ------------------------------------------------
+                # DISPLAY
+                # ------------------------------------------------
 
                 display = self.draw(
                     frame,
@@ -988,7 +2342,15 @@ class RaceVisionAI:
                     break
 
                 if key == ord("l"):
+
                     self.geometry.toggle_overlay()
+
+                if key == ord("d"):
+
+                    self.recognizer.save_debug_crops(
+                        frame,
+                        tracks
+                    )
 
                 if key in (
                     ord("1"),
@@ -1002,6 +2364,7 @@ class RaceVisionAI:
 
                 self.frame_count += 1
 
+        print()
         print("RaceVisionAI stopped.")
 
     # ========================================================
@@ -1010,7 +2373,10 @@ class RaceVisionAI:
 
     def close(self):
 
+        self.recognizer.close()
+
         self.database.close()
+
         cv2.destroyAllWindows()
 
 
@@ -1023,7 +2389,9 @@ if __name__ == "__main__":
     app = RaceVisionAI()
 
     try:
+
         app.run()
 
     finally:
+
         app.close()
