@@ -1,17 +1,41 @@
 """
-RaceVisionAI V0.3
-Track Geometry and Directional Awareness
+RaceVisionAI V0.5
+16-Point Oval Track Calibration
 
-Converts screen coordinates into:
-- Track progress
-- Inside/middle/outside lane
-- Track sector
-- Track-relative lateral movement
+Features:
+- 16-click track calibration
+- Four concentric track boundaries
+- Automatic inside/middle/outside lane regions
+- Elliptical oval geometry
+- Track-relative position detection
+- Lane-change confirmation
+- Boundary uncertainty filtering
+- Lane-change cooldown
+- Track sector awareness
+- Visual lane overlay
+- Compatible with RaceVisionAI V0.4 main.py
+- Independent of simulator telemetry
 
-Designed for a fixed-camera, counterclockwise,
-stadium-shaped oval racetrack.
+Calibration:
 
-No simulator telemetry is used.
+At each of four locations:
+    TOP
+    BOTTOM
+    LEFT
+    RIGHT
+
+Click four boundaries:
+    1. Inner track edge
+    2. Inside/middle divider
+    3. Middle/outside divider
+    4. Outer track edge
+
+Total: 16 clicks.
+
+The system constructs four elliptical boundaries
+and identifies the three racing regions between them.
+
+Designed for fixed-camera oval racing footage.
 """
 
 import math
@@ -20,58 +44,120 @@ import time
 import cv2
 
 
-class TrackGeometry:
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
-    POINT_LABELS = [
-        "OUTER TOP",
-        "OUTER RIGHT",
-        "OUTER BOTTOM",
-        "OUTER LEFT",
-        "INNER TOP",
-        "INNER RIGHT",
-        "INNER BOTTOM",
-        "INNER LEFT",
-    ]
+VERSION = "0.5"
+
+LANE_NAMES = (
+    "INSIDE",
+    "MIDDLE",
+    "OUTSIDE"
+)
+
+BOUNDARY_NAMES = (
+    "INNER TRACK EDGE",
+    "INSIDE / MIDDLE DIVIDER",
+    "MIDDLE / OUTSIDE DIVIDER",
+    "OUTER TRACK EDGE"
+)
+
+SIDES = (
+    "TOP",
+    "BOTTOM",
+    "LEFT",
+    "RIGHT"
+)
+
+BOUNDARY_COLORS = (
+    (80, 220, 80),
+    (0, 255, 255),
+    (0, 165, 255),
+    (220, 220, 220)
+)
+
+LANE_CONFIRM_SECONDS = 0.40
+LANE_CHANGE_COOLDOWN = 0.50
+
+BOUNDARY_MARGIN = 3.0
+
+MIN_RADIUS = 15.0
+
+
+# ============================================================
+# TRACK GEOMETRY
+# ============================================================
+
+class TrackGeometry:
 
     def __init__(self):
 
-        self.points = []
         self.calibrated = False
+
+        self.points = []
+
+        self.boundaries = []
 
         self.cx = 0.0
         self.cy = 0.0
 
-        self.inner_radius = 0.0
-        self.outer_radius = 0.0
-
-        self.left_center = 0.0
-        self.right_center = 0.0
-
-        self.straight_length = 0.0
-        self.lap_length = 0.0
+        self.track_width = 0.0
+        self.track_height = 0.0
 
         self.last_sample = {}
         self.last_event = {}
+        self.lane_states = {}
 
-    # ------------------------------------------------
-    # TRACK CALIBRATION
-    # ------------------------------------------------
+        self.show_overlay = True
+
+    # ========================================================
+    # CALIBRATION
+    # ========================================================
 
     def calibrate(self, screenshot):
 
-        """
-        User clicks eight track-boundary points.
-
-        Outer:
-        Top, right, bottom, left.
-
-        Inner:
-        Top, right, bottom, left.
-        """
+        self.calibrated = False
 
         self.points = []
+        self.boundaries = []
 
-        window = "RaceVisionAI - Track Calibration"
+        self.last_sample.clear()
+        self.last_event.clear()
+        self.lane_states.clear()
+
+        height, width = screenshot.shape[:2]
+
+        self.track_width = width
+        self.track_height = height
+
+        print()
+        print("=" * 60)
+        print("RACEVISIONAI V0.5")
+        print("16-POINT OVAL CALIBRATION")
+        print("=" * 60)
+
+        print()
+        print("You will click 16 points.")
+        print()
+        print("At each side of the oval, click:")
+        print("1. Inner track edge")
+        print("2. Inside/middle divider")
+        print("3. Middle/outside divider")
+        print("4. Outer track edge")
+        print()
+        print("Order:")
+        print("TOP -> BOTTOM -> LEFT -> RIGHT")
+        print()
+        print("Controls:")
+        print("LEFT CLICK: Add point")
+        print("BACKSPACE: Undo")
+        print("R: Restart")
+        print("ENTER: Finish after 16 points")
+        print("ESC: Cancel")
+        print()
+
+        window = "RaceVisionAI - 16 Point Calibration"
 
         cv2.namedWindow(
             window,
@@ -83,37 +169,29 @@ class TrackGeometry:
             if event != cv2.EVENT_LBUTTONDOWN:
                 return
 
-            if len(self.points) >= 8:
+            if len(self.points) >= 16:
                 return
 
-            self.points.append((x, y))
+            index = len(self.points)
+
+            side_index = index // 4
+            boundary_index = index % 4
+
+            self.points.append(
+                (int(x), int(y))
+            )
 
             print(
-                f"{len(self.points)}/8 "
-                f"{self.POINT_LABELS[len(self.points)-1]}: "
+                f"{index + 1}/16 "
+                f"{SIDES[side_index]} | "
+                f"{BOUNDARY_NAMES[boundary_index]} "
                 f"({x}, {y})"
             )
 
-        cv2.setMouseCallback(window, mouse)
-
-        print()
-        print("=" * 50)
-        print("RACEVISIONAI TRACK CALIBRATION")
-        print("=" * 50)
-        print()
-        print("Click the following points:")
-        print()
-        
-        for index, label in enumerate(self.POINT_LABELS):
-
-            print(f"{index + 1}. {label}")
-
-        print()
-        print("Click outer boundaries first.")
-        print("Then click inner boundaries.")
-        print("Press R to restart calibration.")
-        print("Press ESC to cancel.")
-        print()
+        cv2.setMouseCallback(
+            window,
+            mouse
+        )
 
         while True:
 
@@ -121,49 +199,77 @@ class TrackGeometry:
 
             index = len(self.points)
 
-            if index < 8:
+            # ------------------------------------------------
+            # CURRENT INSTRUCTION
+            # ------------------------------------------------
+
+            if index < 16:
+
+                side = SIDES[index // 4]
+
+                boundary = BOUNDARY_NAMES[
+                    index % 4
+                ]
 
                 instruction = (
-                    f"CLICK {index + 1}/8: "
-                    f"{self.POINT_LABELS[index]}"
+                    f"{index + 1}/16 "
+                    f"{side}: {boundary}"
                 )
 
             else:
 
                 instruction = (
-                    "CALIBRATION COMPLETE - PRESS ENTER"
+                    "16/16 COMPLETE - PRESS ENTER"
                 )
+
+            # ------------------------------------------------
+            # HEADER
+            # ------------------------------------------------
+
+            header_height = 75
 
             cv2.rectangle(
                 display,
-                (5, 5),
-                (min(display.shape[1]-1, 600), 50),
-                (20, 20, 20),
+                (0, 0),
+                (width, header_height),
+                (15, 20, 27),
                 -1
             )
 
             cv2.putText(
                 display,
                 instruction,
-                (15, 35),
+                (12, 29),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
+                0.55,
                 (0, 255, 255),
                 2
             )
 
+            cv2.putText(
+                display,
+                "Click inner to outer | R Reset | Backspace Undo",
+                (12, 55),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.43,
+                (230, 230, 230),
+                1
+            )
+
+            # ------------------------------------------------
+            # DRAW SELECTED POINTS
+            # ------------------------------------------------
+
             for i, point in enumerate(self.points):
 
-                color = (
-                    (0, 0, 255)
-                    if i < 4
-                    else (0, 255, 0)
-                )
+                color = BOUNDARY_COLORS[
+                    i % 4
+                ]
 
                 cv2.circle(
                     display,
                     point,
-                    6,
+                    5,
                     color,
                     -1
                 )
@@ -171,268 +277,531 @@ class TrackGeometry:
                 cv2.putText(
                     display,
                     str(i + 1),
-                    (point[0] + 8, point[1] - 8),
+                    (
+                        point[0] + 7,
+                        point[1] - 7
+                    ),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
+                    0.42,
                     color,
-                    2
+                    1
                 )
 
-            cv2.imshow(window, display)
+            # ------------------------------------------------
+            # CONNECT POINTS ACROSS EACH SIDE
+            # ------------------------------------------------
+
+            for side_index in range(4):
+
+                start = side_index * 4
+
+                side_points = self.points[
+                    start:start + 4
+                ]
+
+                for i in range(
+                    len(side_points) - 1
+                ):
+
+                    cv2.line(
+                        display,
+                        side_points[i],
+                        side_points[i + 1],
+                        (150, 150, 150),
+                        1
+                    )
+
+            cv2.imshow(
+                window,
+                display
+            )
 
             key = cv2.waitKey(30) & 0xFF
 
+            # ------------------------------------------------
+            # RESET
+            # ------------------------------------------------
+
             if key == ord("r"):
 
-                self.points = []
+                self.points.clear()
+
                 print("Calibration restarted.")
+
+            # ------------------------------------------------
+            # UNDO
+            # ------------------------------------------------
+
+            elif key in (8, 127):
+
+                if self.points:
+
+                    removed = self.points.pop()
+
+                    print(
+                        f"Removed {removed}"
+                    )
+
+            # ------------------------------------------------
+            # CANCEL
+            # ------------------------------------------------
 
             elif key == 27:
 
                 cv2.destroyWindow(window)
+
                 return False
 
-            elif key in (10, 13) and len(self.points) == 8:
+            # ------------------------------------------------
+            # COMPLETE
+            # ------------------------------------------------
 
-                break
+            elif key in (10, 13):
+
+                if len(self.points) != 16:
+
+                    print(
+                        "All 16 points are required."
+                    )
+
+                    continue
+
+                if self.calculate_geometry():
+
+                    break
+
+                print(
+                    "Invalid calibration. "
+                    "Press R to restart or "
+                    "Backspace to correct points."
+                )
 
         cv2.destroyWindow(window)
-
-        self.calculate_geometry()
-
-        return self.calibrated
-
-    # ------------------------------------------------
-    # BUILD OVAL MODEL
-    # ------------------------------------------------
-
-    def calculate_geometry(self):
-
-        outer = self.points[:4]
-        inner = self.points[4:]
-
-        outer_left = outer[3][0]
-        outer_right = outer[1][0]
-
-        outer_top = outer[0][1]
-        outer_bottom = outer[2][1]
-
-        inner_left = inner[3][0]
-        inner_right = inner[1][0]
-
-        inner_top = inner[0][1]
-        inner_bottom = inner[2][1]
-
-        outer_cx = (outer_left + outer_right) / 2
-        outer_cy = (outer_top + outer_bottom) / 2
-
-        inner_cx = (inner_left + inner_right) / 2
-        inner_cy = (inner_top + inner_bottom) / 2
-
-        self.cx = (outer_cx + inner_cx) / 2
-        self.cy = (outer_cy + inner_cy) / 2
-
-        outer_rx = (outer_right - outer_left) / 2
-        outer_ry = (outer_bottom - outer_top) / 2
-
-        inner_rx = (inner_right - inner_left) / 2
-        inner_ry = (inner_bottom - inner_top) / 2
-
-        self.outer_radius = outer_ry
-        self.inner_radius = inner_ry
-
-        # Stadium oval:
-        # two straight sections joined by semicircles.
-        #
-        # The bends share approximately the same centers.
-
-        outer_half_straight = outer_rx - outer_ry
-        inner_half_straight = inner_rx - inner_ry
-
-        half_straight = (
-            outer_half_straight
-            + inner_half_straight
-        ) / 2
-
-        if (
-            self.inner_radius <= 0
-            or self.outer_radius <= self.inner_radius
-            or half_straight < 0
-        ):
-
-            raise ValueError(
-                "Invalid track calibration. "
-                "Select the outer and inner boundaries carefully."
-            )
-
-        self.left_center = self.cx - half_straight
-        self.right_center = self.cx + half_straight
-
-        self.straight_length = (
-            self.right_center - self.left_center
-        )
-
-        middle_radius = (
-            self.inner_radius + self.outer_radius
-        ) / 2
-
-        self.lap_length = (
-            2 * self.straight_length
-            + 2 * math.pi * middle_radius
-        )
 
         self.calibrated = True
 
         print()
-        print("Track geometry calibrated.")
-        print(f"Center: ({self.cx:.1f}, {self.cy:.1f})")
-        print(f"Inner radius: {self.inner_radius:.1f}")
-        print(f"Outer radius: {self.outer_radius:.1f}")
+        print("=" * 60)
+        print("TRACK CALIBRATION COMPLETE")
+        print("=" * 60)
+
+        print()
+        print("Inside lane: READY")
+        print("Middle lane: READY")
+        print("Outside lane: READY")
+        print()
+        print("Lane-change detection enabled.")
+        print("Boundary uncertainty filtering enabled.")
+        print("No simulator telemetry accessed.")
         print()
 
-    # ------------------------------------------------
+        return True
+
+    # ========================================================
+    # CONSTRUCT TRACK GEOMETRY
+    # ========================================================
+
+    def calculate_geometry(self):
+
+        """
+        Build four elliptical boundaries from
+        their top, bottom, left, and right points.
+
+        Each ellipse has its own center and radii.
+        """
+
+        boundaries = []
+
+        for boundary_index in range(4):
+
+            top = self.points[
+                boundary_index
+            ]
+
+            bottom = self.points[
+                4 + boundary_index
+            ]
+
+            left = self.points[
+                8 + boundary_index
+            ]
+
+            right = self.points[
+                12 + boundary_index
+            ]
+
+            # -----------------------------------------------
+            # ELLIPSE CENTER
+            # -----------------------------------------------
+
+            cx = (
+                left[0] + right[0]
+            ) / 2.0
+
+            cy = (
+                top[1] + bottom[1]
+            ) / 2.0
+
+            # -----------------------------------------------
+            # ELLIPSE RADII
+            # -----------------------------------------------
+
+            rx = (
+                right[0] - left[0]
+            ) / 2.0
+
+            ry = (
+                bottom[1] - top[1]
+            ) / 2.0
+
+            if (
+                rx < MIN_RADIUS
+                or ry < MIN_RADIUS
+            ):
+
+                return False
+
+            boundaries.append({
+                "name": BOUNDARY_NAMES[
+                    boundary_index
+                ],
+                "cx": cx,
+                "cy": cy,
+                "rx": rx,
+                "ry": ry
+            })
+
+        # ----------------------------------------------------
+        # VALIDATE NESTING
+        # ----------------------------------------------------
+
+        # Every boundary should be larger than
+        # the previous boundary.
+        #
+        # Validate this around the full ellipse,
+        # not just at the four calibration points.
+
+        for angle_index in range(72):
+
+            angle = (
+                2.0 * math.pi * angle_index / 72
+            )
+
+            previous_radius = None
+
+            for boundary in boundaries:
+
+                radius = self._ray_distance(
+                    boundary,
+                    angle
+                )
+
+                if radius is None:
+                    return False
+
+                if previous_radius is not None:
+
+                    if radius <= previous_radius + 1.0:
+
+                        return False
+
+                previous_radius = radius
+
+        self.boundaries = boundaries
+
+        # Use the middle of the four ellipse centers
+        # as a reference for progress/sector reporting.
+
+        self.cx = sum(
+            b["cx"] for b in boundaries
+        ) / 4.0
+
+        self.cy = sum(
+            b["cy"] for b in boundaries
+        ) / 4.0
+
+        return True
+
+    # ========================================================
+    # RAY / ELLIPSE INTERSECTION
+    # ========================================================
+
+    def _ray_distance(self, boundary, angle):
+
+        """
+        Distance from the reference center along
+        a ray until it meets an ellipse.
+
+        Used only to validate nested boundaries.
+        """
+
+        # During initial validation, use a common
+        # center estimated from the outer ellipse.
+
+        if not hasattr(self, "_validation_center"):
+
+            outer_top = self.points[3]
+            outer_bottom = self.points[7]
+            outer_left = self.points[11]
+            outer_right = self.points[15]
+
+            origin_x = (
+                outer_left[0] + outer_right[0]
+            ) / 2.0
+
+            origin_y = (
+                outer_top[1] + outer_bottom[1]
+            ) / 2.0
+
+        else:
+
+            origin_x, origin_y = (
+                self._validation_center
+            )
+
+        dx = math.cos(angle)
+        dy = math.sin(angle)
+
+        rx = boundary["rx"]
+        ry = boundary["ry"]
+
+        ox = origin_x - boundary["cx"]
+        oy = origin_y - boundary["cy"]
+
+        a = (
+            (dx * dx) / (rx * rx)
+            + (dy * dy) / (ry * ry)
+        )
+
+        b = 2.0 * (
+            (ox * dx) / (rx * rx)
+            + (oy * dy) / (ry * ry)
+        )
+
+        c = (
+            (ox * ox) / (rx * rx)
+            + (oy * oy) / (ry * ry)
+            - 1.0
+        )
+
+        discriminant = b * b - 4.0 * a * c
+
+        if discriminant < 0:
+            return None
+
+        root = math.sqrt(discriminant)
+
+        t1 = (-b - root) / (2.0 * a)
+        t2 = (-b + root) / (2.0 * a)
+
+        positive = [
+            value
+            for value in (t1, t2)
+            if value >= 0
+        ]
+
+        if not positive:
+            return None
+
+        return max(positive)
+
+    # ========================================================
+    # ELLIPSE DISTANCE
+    # ========================================================
+
+    def ellipse_distance(self, boundary, x, y):
+
+        """
+        Approximate signed distance from an ellipse.
+
+        Negative: inside
+        Positive: outside
+
+        Distance is expressed approximately in pixels.
+        """
+
+        dx = (
+            x - boundary["cx"]
+        )
+
+        dy = (
+            y - boundary["cy"]
+        )
+
+        rx = boundary["rx"]
+        ry = boundary["ry"]
+
+        normalized = math.sqrt(
+            (dx / rx) ** 2
+            + (dy / ry) ** 2
+        )
+
+        scale = min(rx, ry)
+
+        return (
+            normalized - 1.0
+        ) * scale
+
+    # ========================================================
+    # IDENTIFY RACING LANE
+    # ========================================================
+
+    def identify_lane(self, x, y):
+
+        if not self.calibrated:
+            return None
+
+        distances = [
+            self.ellipse_distance(
+                boundary,
+                x,
+                y
+            )
+            for boundary in self.boundaries
+        ]
+
+        # ----------------------------------------------------
+        # BOUNDARY UNCERTAINTY
+        # ----------------------------------------------------
+
+        for distance in distances:
+
+            if abs(distance) < BOUNDARY_MARGIN:
+
+                return None
+
+        # ----------------------------------------------------
+        # INNER FIELD
+        # ----------------------------------------------------
+
+        if distances[0] < 0:
+
+            return None
+
+        # ----------------------------------------------------
+        # INSIDE LANE
+        # ----------------------------------------------------
+
+        if (
+            distances[0] > 0
+            and distances[1] < 0
+        ):
+
+            return "INSIDE"
+
+        # ----------------------------------------------------
+        # MIDDLE LANE
+        # ----------------------------------------------------
+
+        if (
+            distances[1] > 0
+            and distances[2] < 0
+        ):
+
+            return "MIDDLE"
+
+        # ----------------------------------------------------
+        # OUTSIDE LANE
+        # ----------------------------------------------------
+
+        if (
+            distances[2] > 0
+            and distances[3] < 0
+        ):
+
+            return "OUTSIDE"
+
+        return None
+
+    # ========================================================
     # TRACK COORDINATES
-    # ------------------------------------------------
+    # ========================================================
 
     def get_coordinates(self, x, y):
 
         if not self.calibrated:
             return None
 
-        # Find nearest point on the straight portion
-        # between the two semicircular turn centers.
-
-        nearest_x = max(
-            self.left_center,
-            min(self.right_center, x)
+        lane = self.identify_lane(
+            x,
+            y
         )
 
-        dx = x - nearest_x
-        dy = y - self.cy
+        if lane is None:
+            return None
 
-        radial_distance = math.hypot(dx, dy)
-
-        track_width = (
-            self.outer_radius - self.inner_radius
+        lane_index = (
+            LANE_NAMES.index(lane)
         )
 
         lane_position = (
-            radial_distance - self.inner_radius
-        ) / track_width
+            lane_index + 0.5
+        ) / 3.0
 
-        if not -0.15 <= lane_position <= 1.15:
-            return None
+        dx = x - self.cx
+        dy = y - self.cy
 
-        lane_position = max(
-            0.0,
-            min(1.0, lane_position)
+        # ----------------------------------------------------
+        # TRACK SECTOR
+        # ----------------------------------------------------
+
+        outer = self.boundaries[3]
+
+        normalized_x = dx / max(
+            outer["rx"],
+            1.0
         )
 
-        middle_radius = (
-            self.inner_radius + self.outer_radius
-        ) / 2
+        normalized_y = dy / max(
+            outer["ry"],
+            1.0
+        )
 
-        # Clockwise screen geometry is converted to
-        # counterclockwise racing progress.
-        #
-        # Starting reference: top of right-hand turn.
-        #
-        # Top straight -> left turn ->
-        # bottom straight -> right turn.
+        if abs(normalized_x) > abs(normalized_y):
 
-        if x < self.left_center:
+            if dx < 0:
 
-            sector = "LEFT_TURN"
+                sector = "LEFT_TURN"
 
-            angle = math.atan2(
-                -(y - self.cy),
-                x - self.left_center
-            )
+            else:
 
-            if angle < math.pi / 2:
-                angle += 2 * math.pi
-
-            progress_distance = (
-                self.straight_length
-                + (angle - math.pi / 2)
-                * middle_radius
-            )
-
-        elif x > self.right_center:
-
-            sector = "RIGHT_TURN"
-
-            angle = math.atan2(
-                -(y - self.cy),
-                x - self.right_center
-            )
-
-            if angle < 3 * math.pi / 2:
-                angle += 2 * math.pi
-
-            progress_distance = (
-                2 * self.straight_length
-                + math.pi * middle_radius
-                + (angle - 3 * math.pi / 2)
-                * middle_radius
-            )
-
-        elif y <= self.cy:
-
-            sector = "TOP_STRAIGHT"
-
-            progress_distance = (
-                self.right_center - x
-            )
+                sector = "RIGHT_TURN"
 
         else:
 
-            sector = "BOTTOM_STRAIGHT"
+            if dy < 0:
 
-            progress_distance = (
-                self.straight_length
-                + math.pi * middle_radius
-                + (x - self.left_center)
-            )
+                sector = "TOP_STRAIGHT"
+
+            else:
+
+                sector = "BOTTOM_STRAIGHT"
+
+        # ----------------------------------------------------
+        # APPROXIMATE LAP PROGRESS
+        # ----------------------------------------------------
+
+        angle = math.atan2(
+            -normalized_y,
+            normalized_x
+        )
 
         progress = (
-            progress_distance / self.lap_length
-        ) % 1.0
-
-        if lane_position < 1 / 3:
-
-            lane = "INSIDE"
-
-        elif lane_position < 2 / 3:
-
-            lane = "MIDDLE"
-
-        else:
-
-            lane = "OUTSIDE"
+            angle % math.tau
+        ) / math.tau
 
         return {
             "progress": progress,
             "lane_position": lane_position,
             "lane": lane,
-            "sector": sector,
+            "sector": sector
         }
 
-    # ------------------------------------------------
-    # TRACK-RELATIVE MOVEMENT
-    # ------------------------------------------------
+    # ========================================================
+    # ANALYZE TRACKED VEHICLE
+    # ========================================================
 
     def analyze_track(self, track):
-
-        """
-        Compare current and earlier lane positions.
-
-        Distinguishes lateral movement from normal
-        progress around the oval.
-
-        Movement events are time-windowed to reduce
-        frame-to-frame noise.
-        """
 
         coordinates = self.get_coordinates(
             track.x,
@@ -440,64 +809,280 @@ class TrackGeometry:
         )
 
         if coordinates is None:
+
             return None
 
         now = time.monotonic()
 
-        track.track_progress = coordinates["progress"]
-        track.lane_position = coordinates["lane_position"]
-        track.racing_lane = coordinates["lane"]
-        track.track_sector = coordinates["sector"]
+        detected_lane = coordinates["lane"]
 
-        previous = self.last_sample.get(track.id)
-
-        if previous is None:
-
-            self.last_sample[track.id] = (
-                now,
-                track.lane_position,
-                track.racing_lane
-            )
-
-            return "OBSERVING"
-
-        previous_time, previous_position, previous_lane = previous
-
-        elapsed = now - previous_time
-
-        # Compare changes over at least 0.4 seconds,
-        # rather than classifying individual frames.
-
-        if elapsed < 0.4:
-            return "OBSERVING"
-
-        lateral_change = (
-            track.lane_position - previous_position
+        track.track_progress = (
+            coordinates["progress"]
         )
 
-        if lateral_change > 0.12:
+        track.track_sector = (
+            coordinates["sector"]
+        )
 
-            decision = "MOVING_OUTSIDE"
+        track.lane_position = (
+            coordinates["lane_position"]
+        )
 
-        elif lateral_change < -0.12:
+        # ----------------------------------------------------
+        # INITIALIZE TRACK
+        # ----------------------------------------------------
 
-            decision = "MOVING_INSIDE"
+        if track.id not in self.lane_states:
 
-        else:
+            self.lane_states[track.id] = {
 
-            decision = "HOLDING_LANE"
+                "confirmed_lane": None,
 
-        # Record explicit lane transitions.
-        if previous_lane != track.racing_lane:
+                "candidate_lane": detected_lane,
 
-            decision = (
-                f"{previous_lane}_TO_{track.racing_lane}"
-            )
+                "candidate_since": now,
+
+                "last_change": 0.0
+            }
+
+            track.racing_lane = "UNKNOWN"
+
+            return "OBSERVING"
+
+        state = self.lane_states[
+            track.id
+        ]
+
+        # ----------------------------------------------------
+        # INITIAL LANE CONFIRMATION
+        # ----------------------------------------------------
+
+        if state["confirmed_lane"] is None:
+
+            if detected_lane != state["candidate_lane"]:
+
+                state["candidate_lane"] = detected_lane
+                state["candidate_since"] = now
+
+                return "OBSERVING"
+
+            if (
+                now - state["candidate_since"]
+                < LANE_CONFIRM_SECONDS
+            ):
+
+                return "OBSERVING"
+
+            state["confirmed_lane"] = detected_lane
+
+            track.racing_lane = detected_lane
+
+            return "HOLDING_LANE"
+
+        # ----------------------------------------------------
+        # CONFIRMED LANE
+        # ----------------------------------------------------
+
+        confirmed_lane = state["confirmed_lane"]
+
+        track.racing_lane = confirmed_lane
+
+        # ----------------------------------------------------
+        # HOLDING CURRENT LANE
+        # ----------------------------------------------------
+
+        if detected_lane == confirmed_lane:
+
+            state["candidate_lane"] = confirmed_lane
+            state["candidate_since"] = now
+
+            return "HOLDING_LANE"
+
+        # ----------------------------------------------------
+        # NEW LANE CANDIDATE
+        # ----------------------------------------------------
+
+        if detected_lane != state["candidate_lane"]:
+
+            state["candidate_lane"] = detected_lane
+            state["candidate_since"] = now
+
+            return "OBSERVING"
+
+        # ----------------------------------------------------
+        # STABILITY CHECK
+        # ----------------------------------------------------
+
+        if (
+            now - state["candidate_since"]
+            < LANE_CONFIRM_SECONDS
+        ):
+
+            return "OBSERVING"
+
+        # ----------------------------------------------------
+        # COOLDOWN
+        # ----------------------------------------------------
+
+        if (
+            now - state["last_change"]
+            < LANE_CHANGE_COOLDOWN
+        ):
+
+            return "OBSERVING"
+
+        # ----------------------------------------------------
+        # CONFIRM LANE CHANGE
+        # ----------------------------------------------------
+
+        previous_lane = confirmed_lane
+
+        new_lane = detected_lane
+
+        state["confirmed_lane"] = new_lane
+        state["candidate_lane"] = new_lane
+
+        state["candidate_since"] = now
+        state["last_change"] = now
+
+        track.racing_lane = new_lane
+
+        decision = (
+            f"{previous_lane}_TO_{new_lane}"
+        )
+
+        self.last_event[track.id] = {
+            "time": now,
+            "decision": decision,
+            "previous_lane": previous_lane,
+            "new_lane": new_lane
+        }
 
         self.last_sample[track.id] = (
             now,
             track.lane_position,
-            track.racing_lane
+            new_lane
+        )
+
+        print(
+            f"[LANE CHANGE] "
+            f"T{track.id} "
+            f"#{track.car_number or '?'} "
+            f"{decision}"
         )
 
         return decision
+
+    # ========================================================
+    # DRAW CALIBRATED LANES
+    # ========================================================
+
+    def draw_overlay(self, frame):
+
+        display = frame.copy()
+
+        if not self.calibrated:
+            return display
+
+        if not self.show_overlay:
+            return display
+
+        for index, boundary in enumerate(
+            self.boundaries
+        ):
+
+            color = BOUNDARY_COLORS[index]
+
+            center = (
+                round(boundary["cx"]),
+                round(boundary["cy"])
+            )
+
+            axes = (
+                round(boundary["rx"]),
+                round(boundary["ry"])
+            )
+
+            cv2.ellipse(
+                display,
+                center,
+                axes,
+                0,
+                0,
+                360,
+                color,
+                2
+            )
+
+        # ----------------------------------------------------
+        # LANE LEGEND
+        # ----------------------------------------------------
+
+        legend = (
+            ("INSIDE", (80, 220, 80)),
+            ("MIDDLE", (0, 255, 255)),
+            ("OUTSIDE", (0, 165, 255))
+        )
+
+        x = 15
+        y = display.shape[0] - 85
+
+        cv2.rectangle(
+            display,
+            (5, y - 20),
+            (155, y + 75),
+            (15, 20, 27),
+            -1
+        )
+
+        for label, color in legend:
+
+            cv2.putText(
+                display,
+                label,
+                (x, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                color,
+                1
+            )
+
+            y += 25
+
+        return display
+
+    # ========================================================
+    # TOGGLE OVERLAY
+    # ========================================================
+
+    def toggle_overlay(self):
+
+        self.show_overlay = (
+            not self.show_overlay
+        )
+
+        print(
+            "Lane overlay:",
+            "ON" if self.show_overlay else "OFF"
+        )
+
+    # ========================================================
+    # RESET TRACK HISTORY
+    # ========================================================
+
+    def reset_track(self, track_id):
+
+        self.last_sample.pop(
+            track_id,
+            None
+        )
+
+        self.last_event.pop(
+            track_id,
+            None
+        )
+
+        self.lane_states.pop(
+            track_id,
+            None
+        )
