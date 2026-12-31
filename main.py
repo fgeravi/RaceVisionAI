@@ -50,6 +50,34 @@ import re
 import math
 
 from pathlib import Path
+
+# ============================================================
+# TRACKING CLEANUP V0.7.2
+# ============================================================
+
+TRACKING_CLEANUP_V072 = True
+
+# How long to visually display a missing car.
+GHOST_DISPLAY_FRAMES = 10
+
+# Maximum gap for automatic track reconnection.
+REACQUIRE_MAX_MISSED_FRAMES = 6
+
+# Maximum distance for uncertain reassociation.
+REACQUIRE_MAX_DISTANCE = 32.0
+
+# Reject large appearance changes after loss.
+REACQUIRE_APPEARANCE_FACTOR = 0.65
+
+# Reject large bounding-box size changes.
+REACQUIRE_MAX_SIZE_RATIO = 1.65
+
+# Keep missing identities briefly without
+# continuing to show their rectangles.
+CLEANUP_IDENTIFIED_HOLD = 45
+
+CLEANUP_UNKNOWN_HOLD = 8
+
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 
@@ -783,6 +811,16 @@ class ObjectTracker:
 
         x, y, box, appearance = detection
 
+        # An old missing track is not allowed to
+        # claim a newly detected object based
+        # on its position alone.
+
+        if (
+            track.missed_frames
+            > REACQUIRE_MAX_MISSED_FRAMES
+        ):
+            return None
+
         predicted = track.predict()
 
         position_distance = distance_between(
@@ -795,10 +833,19 @@ class ObjectTracker:
             (x, y)
         )
 
-        if actual_distance > MAX_TRACK_DISTANCE:
+        max_distance = MAX_TRACK_DISTANCE
+
+        if track.missed_frames > 0:
+
+            max_distance = min(
+                max_distance,
+                REACQUIRE_MAX_DISTANCE
+            )
+
+        if actual_distance > max_distance:
             return None
 
-        if position_distance > MAX_TRACK_DISTANCE:
+        if position_distance > max_distance:
             return None
 
         old_area = box_area(track.box)
@@ -812,7 +859,13 @@ class ObjectTracker:
             min(old_area, new_area)
         )
 
-        if size_ratio > 2.4:
+        size_limit = 2.4
+
+        if track.missed_frames > 0:
+
+            size_limit = REACQUIRE_MAX_SIZE_RATIO
+
+        if size_ratio > size_limit:
             return None
 
         color_distance = appearance_distance(
@@ -820,10 +873,32 @@ class ObjectTracker:
             appearance
         )
 
+        if track.missed_frames > 0:
+
+            # Do not reconnect an identified car
+            # without usable appearance evidence.
+
+            if (
+                track.car_number is not None
+                and (
+                    track.appearance is None
+                    or appearance is None
+                )
+            ):
+                return None
+
+        appearance_limit = MAX_APPEARANCE_DISTANCE
+
+        if track.missed_frames > 0:
+
+            appearance_limit *= (
+                REACQUIRE_APPEARANCE_FACTOR
+            )
+
         if (
             track.appearance is not None
             and appearance is not None
-            and color_distance > MAX_APPEARANCE_DISTANCE
+            and color_distance > appearance_limit
         ):
 
             return None
@@ -982,10 +1057,13 @@ class ObjectTracker:
 
             track.mark_missing()
 
+            # Keep identity temporarily, but do not
+            # keep its rectangle visible indefinitely.
+
             hold_frames = (
-                IDENTIFIED_HOLD_FRAMES
-                if getattr(track, "car_number", None) is not None
-                else UNKNOWN_HOLD_FRAMES
+                CLEANUP_IDENTIFIED_HOLD
+                if track.car_number is not None
+                else CLEANUP_UNKNOWN_HOLD
             )
 
             if track.missed_frames > hold_frames:
@@ -1015,6 +1093,15 @@ class ObjectTracker:
             for track in self.tracks.values():
 
                 if track.missed_frames == 0:
+                    continue
+
+                # Long-missing tracks must not
+                # suppress legitimate new vehicles.
+
+                if (
+                    track.missed_frames
+                    > REACQUIRE_MAX_MISSED_FRAMES
+                ):
                     continue
 
                 if distance_between(
@@ -1058,6 +1145,15 @@ class ObjectTracker:
         for track in self.tracks.values():
 
             if track.id == exclude_id:
+                continue
+
+            # A stale last-known identity should
+            # not prevent fresh OCR confirmation.
+
+            if (
+                track.missed_frames
+                > REACQUIRE_MAX_MISSED_FRAMES
+            ):
                 continue
 
             if track.car_number == number:
@@ -1707,7 +1803,7 @@ class RaceVisionAI:
 
         print()
         print("=" * 56)
-        print("RACEVISION AI V0.6.1")
+        print("RACEVISION AI V0.7.1")
         print("OCR RECOVERY AND VEHICLE TRACKING")
         print("=" * 56)
 
@@ -1749,7 +1845,7 @@ class RaceVisionAI:
         print("1/2/3: Assign team identity")
         print("L: Toggle lane overlay")
         print("D: Save OCR debug images")
-        print("Q: Quit")
+        print("H: Show controls | M: Manual ID | Q: Quit")
         print()
 
     # ========================================================
@@ -2016,7 +2112,7 @@ class RaceVisionAI:
                     continue
                 if getattr(track, "car_number", None) is None:
                     continue
-                if track.missed_frames > IDENTIFIED_HOLD_FRAMES:
+                if track.missed_frames > GHOST_DISPLAY_FRAMES:
                     continue
 
             x, y, w, h = track.box
@@ -2100,6 +2196,112 @@ class RaceVisionAI:
             fps
         )
 
+
+        # ================================================
+        # CONTROLS UI
+        # ================================================
+
+        panel_h, panel_w = panel.shape[:2]
+
+        cv2.putText(
+            panel,
+            "H: CONTROLS | M: MANUAL ID",
+            (10, panel_h - 10),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.38,
+            (180, 220, 220),
+            1,
+            cv2.LINE_AA
+        )
+
+        if getattr(self, "show_controls", False):
+
+            controls = [
+                "RACEVISIONAI CONTROLS",
+                "",
+                "H - Toggle this menu",
+                "M - Manual NASCAR ID",
+                "L - Toggle lane rings",
+                "D - Save OCR debug crops",
+                "1-3 - Assign team slot",
+                "Q - Quit",
+                "",
+                "Click a tracking box to select"
+            ]
+
+            box_h = min(
+                panel_h - 20,
+                30 + len(controls) * 19
+            )
+
+            top = max(5, panel_h - box_h - 35)
+
+            cv2.rectangle(
+                panel,
+                (5, top),
+                (panel_w - 5, top + box_h),
+                (15, 25, 38),
+                -1
+            )
+
+            for i, line in enumerate(controls):
+
+                yy = top + 23 + i * 19
+
+                if yy >= panel_h - 10:
+                    break
+
+                cv2.putText(
+                    panel,
+                    line,
+                    (13, yy),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.39,
+                    (230, 235, 240),
+                    1,
+                    cv2.LINE_AA
+                )
+
+        if getattr(self, "manual_id_mode", False):
+
+            message = (
+                "MANUAL ID: #"
+                + self.manual_id_digits
+                + "_ ENTER=SAVE ESC=CANCEL"
+            )
+
+            cv2.rectangle(
+                panel,
+                (5, 5),
+                (panel_w - 5, 40),
+                (25, 42, 65),
+                -1
+            )
+
+            cv2.putText(
+                panel,
+                message[:46],
+                (10, 27),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.38,
+                (0, 255, 255),
+                1,
+                cv2.LINE_AA
+            )
+
+        elif getattr(self, "controls_notice", ""):
+
+            cv2.putText(
+                panel,
+                self.controls_notice[:43],
+                (10, panel_h - 32),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.38,
+                (0, 210, 255),
+                1,
+                cv2.LINE_AA
+            )
+
         return np.hstack(
             (display, panel)
         )
@@ -2111,6 +2313,11 @@ class RaceVisionAI:
     def run(self):
 
         self.configure()
+
+        self.show_controls = False
+        self.manual_id_mode = False
+        self.manual_id_digits = ""
+        self.controls_notice = ""
 
         with mss.mss() as capture:
 
@@ -2196,7 +2403,7 @@ class RaceVisionAI:
             last_frame = time.monotonic()
 
             print()
-            print("RaceVisionAI V0.6.2 running.")
+            print("RaceVisionAI V0.7.1 running.")
             print("Press D to inspect OCR crops.")
             print("Press L for lane overlay.")
             print("Press Q to quit.")
@@ -2337,6 +2544,127 @@ class RaceVisionAI:
                 )
 
                 key = cv2.waitKey(1) & 0xFF
+
+                # ============================================
+                # MANUAL NUMBER ASSIGNMENT
+                # ============================================
+
+                if self.manual_id_mode:
+
+                    if 48 <= key <= 57:
+
+                        if len(self.manual_id_digits) < 3:
+                            self.manual_id_digits += chr(key)
+
+                        key = 255
+
+                    elif key in (8, 127):
+
+                        self.manual_id_digits = (
+                            self.manual_id_digits[:-1]
+                        )
+
+                        key = 255
+
+                    elif key in (10, 13):
+
+                        selected = tracks.get(
+                            self.selected_id
+                        )
+
+                        if selected is None:
+
+                            self.controls_notice = (
+                                "Select a car first"
+                            )
+
+                        elif not self.manual_id_digits:
+
+                            self.controls_notice = (
+                                "Enter a NASCAR number"
+                            )
+
+                        else:
+
+                            number = int(
+                                self.manual_id_digits
+                            )
+
+                            if self.tracker.number_in_use(
+                                number,
+                                exclude_id=selected.id
+                            ):
+
+                                self.controls_notice = (
+                                    f"#{number} already assigned"
+                                )
+
+                            elif selected.assign_number(
+                                number,
+                                self.drivers,
+                                manual=True
+                            ):
+
+                                self.controls_notice = (
+                                    f"T{selected.id} assigned #{number}"
+                                )
+
+                                self.manual_id_mode = False
+                                self.manual_id_digits = ""
+
+                            else:
+
+                                self.controls_notice = (
+                                    "Invalid NASCAR number"
+                                )
+
+                        key = 255
+
+                    elif key == 27:
+
+                        self.manual_id_mode = False
+                        self.manual_id_digits = ""
+
+                        self.controls_notice = (
+                            "Manual assignment cancelled"
+                        )
+
+                        key = 255
+
+                    elif key != 255:
+
+                        key = 255
+
+                elif key == ord("h"):
+
+                    self.show_controls = (
+                        not self.show_controls
+                    )
+
+                    key = 255
+
+                elif key == ord("m"):
+
+                    selected = tracks.get(
+                        self.selected_id
+                    )
+
+                    if selected is None:
+
+                        self.controls_notice = (
+                            "Click a tracked car first"
+                        )
+
+                    else:
+
+                        self.manual_id_mode = True
+                        self.manual_id_digits = ""
+
+                        self.controls_notice = (
+                            "Enter number, then press ENTER"
+                        )
+
+                    key = 255
 
                 if key == ord("q"):
                     break
